@@ -1659,6 +1659,10 @@ static void a_imagen(fz_context *ctx, fz_pixmap *pix, Imagen *out) {
 }
 
 int puente_dibujar(Puente *p, const Pagina *pg, int lado, Imagen *out, double *wpt, double *hpt, char *err, size_t nerr) {
+    if (dic_crudo(dic_get(p->d, doc_trailer(p->d), "Root"), "OCProperties")) {
+        if (err && nerr) snprintf(err, nerr, "el documento usa contenido opcional (OCProperties)");
+        return 0;
+    }
     asegurar_ctx(p);
     fz_context *ctx = p->ctx;
     pdf_obj *dic = NULL, *ref = NULL;

@@ -94,7 +94,7 @@ struct qjt_doc {
 
 const char *qjt_version(char *buf, size_t n) {
     if (!buf || !n) return "";
-    snprintf(buf, n, "2 + MuPDF %s", puente_version());
+    snprintf(buf, n, "3 + MuPDF %s", puente_version());
     return buf;
 }
 
@@ -203,6 +203,7 @@ void qjt_close(qjt_doc *doc) {
     free(doc->ultima);
     for (int k = 0; k < VISTAS; k++) free(doc->vistas[k].im.rgb);
     puente_liberar(doc->puente);
+    motor_cerrar();
     patron_cerrar();
     sombra_cerrar();
     doc_cerrar(doc->d);

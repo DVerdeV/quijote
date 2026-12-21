@@ -264,14 +264,14 @@ Obj *leer_objeto(Lex *lx) {
         const uint8_t *p = lx->p;
         if (!leer_numero(&p, lx->fin, &r, &entero)) return NULL;
         lx->p = p;
-        if (entero && r >= 0) {
+        if (entero && r >= 0 && r <= 2147483647.0) {
             // ¿Referencia "num gen R"?
             Lex q = *lx;
             saltar_blancos(&q);
             double g;
             int ge;
             const uint8_t *p2 = q.p;
-            if (p2 < q.fin && *p2 >= '0' && *p2 <= '9' && leer_numero(&p2, q.fin, &g, &ge) && ge) {
+            if (p2 < q.fin && *p2 >= '0' && *p2 <= '9' && leer_numero(&p2, q.fin, &g, &ge) && ge && g >= 0 && g <= 2147483647.0) {
                 q.p = p2;
                 saltar_blancos(&q);
                 if (q.p < q.fin && *q.p == 'R' && (q.p + 1 >= q.fin || !es_regular(q.p[1]))) {
@@ -283,8 +283,9 @@ Obj *leer_objeto(Lex *lx) {
                 }
             }
         }
-        Obj *o = nuevo(lx, entero ? T_ENT : T_REAL);
-        if (entero)
+        int cabe_i64 = entero && r >= -9007199254740992.0 && r <= 9007199254740992.0;
+        Obj *o = nuevo(lx, cabe_i64 ? T_ENT : T_REAL);
+        if (cabe_i64)
             o->i = (int64_t)r;
         else
             o->r = r;

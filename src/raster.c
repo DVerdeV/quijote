@@ -7,6 +7,14 @@ static inline void mezclar_px(float *p, const float *rgb, float a) {
     p[2] += a * (rgb[2] - p[2]);
 }
 
+static inline void mezclar_px_a(float *p, float *pa, const float *rgb, float a) {
+    float resto = 1.0f - a;
+    p[0] = p[0] * resto + rgb[0] * a;
+    p[1] = p[1] * resto + rgb[1] * a;
+    p[2] = p[2] * resto + rgb[2] * a;
+    *pa = *pa * resto + a;
+}
+
 #if defined(__aarch64__) && !defined(SIN_NEON)
 #include <arm_neon.h>
 #endif
@@ -42,11 +50,19 @@ void pintar_caja(Lienzo *l, int fila0, int fila1, double x0, double y0, double x
     float izq = (float)(fmin(ix0 + 1, x1) - x0), der = (float)(x1 - fmax(ix1 - 1, x0));
     for (int y = iy0; y < iy1; y++) {
         float cy = (float)(fmin(y + 1, y1) - fmax(y, y0)) * alfa;
-        float *p = l->px + ((size_t)(y - l->base) * (size_t)l->w + (size_t)ix0) * 3;
-        mezclar_px(p, rgb, cy * izq);
-        if (ix1 - ix0 > 1) {
-            if (ix1 - ix0 > 2) mezclar_tramo(p + 3, ix1 - ix0 - 2, rgb, cy);
-            mezclar_px(p + 3 * (ix1 - 1 - ix0), rgb, cy * der);
+        size_t off = (size_t)(y - l->base) * (size_t)l->w + (size_t)ix0;
+        float *p = l->px + off * 3;
+        if (l->alfa) {
+            float *pa = l->alfa + off;
+            mezclar_px_a(p, pa, rgb, cy * izq);
+            for (int x = 1; x < ix1 - ix0 - 1; x++) mezclar_px_a(p + 3 * x, pa + x, rgb, cy);
+            if (ix1 - ix0 > 1) mezclar_px_a(p + 3 * (ix1 - 1 - ix0), pa + (ix1 - 1 - ix0), rgb, cy * der);
+        } else {
+            mezclar_px(p, rgb, cy * izq);
+            if (ix1 - ix0 > 1) {
+                if (ix1 - ix0 > 2) mezclar_tramo(p + 3, ix1 - ix0 - 2, rgb, cy);
+                mezclar_px(p + 3 * (ix1 - 1 - ix0), rgb, cy * der);
+            }
         }
     }
 }
@@ -257,7 +273,9 @@ void pintar_poligonos(Lienzo *l, int fila0, int fila1, const float *pts, const i
     }
     for (int y = 0; y < filas; y++) {
         const float *fila = a + (size_t)y * (size_t)(ancho + 2);
-        float *p = l->px + ((size_t)(by0 + y - l->base) * (size_t)l->w + (size_t)bx0) * 3;
+        size_t off = (size_t)(by0 + y - l->base) * (size_t)l->w + (size_t)bx0;
+        float *p = l->px + off * 3;
+        float *pa = l->alfa ? l->alfa + off : NULL;
         float acc = 0;
         for (int x = 0; x < ancho; x++) {
             acc += fila[x];
@@ -268,7 +286,10 @@ void pintar_poligonos(Lienzo *l, int fila0, int fila1, const float *pts, const i
                 if (c > 1) c = 2 - c;
             } else if (c > 1)
                 c = 1;
-            if (c > 1e-6f) mezclar_px(p + 3 * x, rgb, c * alfa);
+            if (c > 1e-6f) {
+                if (pa) mezclar_px_a(p + 3 * x, pa + x, rgb, c * alfa);
+                else mezclar_px(p + 3 * x, rgb, c * alfa);
+            }
         }
     }
     if (a != local) free(a);
@@ -317,16 +338,23 @@ void a_bytes(const float *p, uint8_t *q, size_t n) {
     }
 }
 
-void pintar_textura(Lienzo *l, int fila0, int fila1, const uint8_t *px, int n, float alfa) {
+void pintar_textura_en(Lienzo *l, int fila0, int fila1, const uint8_t *px, int tw, int th, int n, int x0, int y0, float alfa) {
+    int ya = MAX(fila0, y0), yb = MIN(fila1, y0 + th);
+    int xa = MAX(0, x0), xb = MIN(l->w, x0 + tw);
+    if (ya >= yb || xa >= xb) return;
     const float k = alfa / 255.0f;
-    for (int y = fila0; y < fila1; y++) {
-        float *p = l->px + (size_t)(y - l->base) * (size_t)l->w * 3;
-        const uint8_t *s = px + (size_t)y * (size_t)l->w * (size_t)n;
-        for (int x = 0; x < l->w; x++, p += 3, s += n) {
+    for (int y = ya; y < yb; y++) {
+        float *p = l->px + ((size_t)(y - l->base) * (size_t)l->w + (size_t)xa) * 3;
+        const uint8_t *s = px + ((size_t)(y - y0) * (size_t)tw + (size_t)(xa - x0)) * (size_t)n;
+        for (int x = xa; x < xb; x++, p += 3, s += n) {
             float resto = n == 4 ? 1 - s[3] * k : 1 - alfa;
             p[0] = p[0] * resto + s[0] * k;
             p[1] = p[1] * resto + s[1] * k;
             p[2] = p[2] * resto + s[2] * k;
         }
     }
+}
+
+void pintar_textura(Lienzo *l, int fila0, int fila1, const uint8_t *px, int n, float alfa) {
+    pintar_textura_en(l, fila0, fila1, px, l->w, l->h, n, 0, 0, alfa);
 }

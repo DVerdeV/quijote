@@ -8,8 +8,9 @@
 
 typedef struct {
     int w, h;
-    float *px;  // 3 valores por píxel, de 0 a 1
-    int base;   // fila del lienzo que corresponde a la primera de `px` (0 salvo en las tiras sueltas)
+    float *px;    // 3 valores por píxel, de 0 a 1 (premultiplicados si alfa != NULL)
+    int base;     // fila del lienzo que corresponde a la primera de `px` (0 salvo en las tiras sueltas)
+    float *alfa;  // opcional: 1 valor por píxel para componer sobre fondo transparente (formularios cacheados)
 } Lienzo;
 
 // Rectángulo alineado con los ejes, con cobertura exacta en los bordes.
@@ -37,7 +38,9 @@ void pintar_poligonos(Lienzo *l, int fila0, int fila1, const float *pts, const i
 // dejen una costura.
 void pintar_banda(Lienzo *l, int fila0, int fila1, const double *q, const float *rgb, float alfa);
 
-// Textura RGBA premultiplicada de 8 bits del tamaño del lienzo, compuesta entera encima.
+// Textura RGBA premultiplicada (o RGB) de 8 bits colocada en (x0, y0), compuesta encima.
+void pintar_textura_en(Lienzo *l, int fila0, int fila1, const uint8_t *px, int tw, int th, int n, int x0, int y0, float alfa);
+// Atajo cuando la textura coincide con el lienzo entero.
 void pintar_textura(Lienzo *l, int fila0, int fila1, const uint8_t *px, int n, float alfa);
 
 // n valores de 0 a 1 pasados a bytes, con redondeo.

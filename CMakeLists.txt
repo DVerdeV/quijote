@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(quijote VERSION 2.0.0 LANGUAGES C)
+project(quijote VERSION 3.0.0 LANGUAGES C)
 
 option(QUIJOTE_BUILD_CLI "Compilar el binario independiente quijote-cli" ON)
 option(QUIJOTE_SIN_NEON "Desactivar NEON (y JIT) para compilar en C escalar puro" OFF)

@@ -380,10 +380,548 @@ static void jit_compilar(const Prog *p, int reg_guarda, int reg_nucleo, Jit *j) 
     }
     free(e);
 }
+
+// --------------------------------------------------------------------------------- JIT NEON 16x (4x int32x4) para bucles parametrizados
+
+// Ejecuta `rep` vueltas de un bucle parametrizado sobre `n16` grupos de 16 carriles (4 vectores int32x4).
+// `st` contiene n16 * 4 * K vectores de 4 int32_t (orden: por cada grupo de 16, los 4 vectores de K ranuras).
+typedef void (*ParamJit)(int32_t *st, const int32_t *params, long rep, long n16);
+
+typedef struct {
+    ParamJit fn;
+    void *mem;
+    size_t tam;
+    int K;
+} JitParam;
+
+static void jit_param_liberar(JitParam *j) {
+    if (j->mem) munmap(j->mem, j->tam);
+    memset(j, 0, sizeof *j);
+}
+
+static void emitir_mov_w(Emisor *e, int reg, uint32_t v) {
+    emitir(e, 0x52800000u | ((v & 0xFFFFu) << 5) | (uint32_t)reg);
+    uint32_t hi = (v >> 16) & 0xFFFFu;
+    if (hi) emitir(e, 0x72A00000u | (hi << 5) | (uint32_t)reg);
+}
+
+// Detecta la forma general de Feistel cuadrático: K == 2, sal[1] == 0 (intercambio),
+// sal[0] = (slot1 + slot0*slot0 + param) mod p (con p constante positiva <= 65536).
+// Cuando encaja, genera un bucle desenrollado 2 rondas (ping-pong sobre x e y) de 8 vectores = 32 carriles
+// sin ninguna instrucción mov (5 ops NEON por 4 píxeles y 8 cadenas independientes).
+static int jit_param_generar_feistel(const Prog *p, int K, int param_reg, Emisor *e) {
+    if (K != 2 || p->nsal != 2 || p->n > 6 || p->nreg > 64) return 0;
+    // Verificar qué registro corresponde a cada entrada (0 = y, 1 = x, param_reg = k).
+    // Tras `programar` + `fundir`, la salida 1 puede ser `0` o `N_MOV(0)`.
+    int r_y = 0, r_x = 1;
+    int s1 = p->sal[1], s0 = p->sal[0];
+    // Rastrear alias de N_MOV.
+    int alias[64];
+    for (int r = 0; r < p->nreg; r++) alias[r] = r;
+    int32_t kval[64] = {0};
+    uint8_t esk[64] = {0};
+    for (int i = 0; i < p->nk; i++) {
+        double v = p->val_k[i];
+        if (isfinite(v) && v == floor(v) && v >= 2 && v <= 65536) {
+            esk[p->reg_k[i]] = 1;
+            kval[p->reg_k[i]] = (int32_t)v;
+        }
+    }
+    const Ins *prod[64] = {0};
+    for (int i = 0; i < p->n; i++) {
+        const Ins *in = p->ins + i;
+        if (in->op == N_MOV) alias[in->d] = alias[in->a];
+        else prod[in->d] = in;
+    }
+    if (alias[s1] != r_y) return 0;
+    const Ins *im = prod[alias[s0]];
+    if (!im || im->op != N_MOD || !esk[alias[im->b]]) return 0;
+    int32_t dv = kval[alias[im->b]];
+    // El dividendo de N_MOD debe ser la suma de {y*y, x, param_reg} en cualquier orden/asociación.
+    // Desplegar el árbol de sumas/F_MULADD en sus términos aditivos.
+    int tiene_x = 0, tiene_k = 0, tiene_y2 = 0, ok = 1;
+    int cola[16], ncola = 0;
+    cola[ncola++] = alias[im->a];
+    while (ncola > 0 && ok) {
+        int r = cola[--ncola];
+        if (r == r_x) { tiene_x++; continue; }
+        if (r == param_reg) { tiene_k++; continue; }
+        const Ins *q = prod[r];
+        if (!q) { ok = 0; break; }
+        if (q->op == N_ADD) {
+            if (ncola + 2 > 16) { ok = 0; break; }
+            cola[ncola++] = alias[q->a];
+            cola[ncola++] = alias[q->b];
+        } else if (q->op == N_MUL && alias[q->a] == r_y && alias[q->b] == r_y) {
+            tiene_y2++;
+        } else if (q->op == F_MULADD && alias[q->a] == r_y && alias[q->b] == r_y) {
+            tiene_y2++;
+            if (ncola + 1 > 16) { ok = 0; break; }
+            cola[ncola++] = alias[q->c];
+        } else {
+            ok = 0;
+        }
+    }
+    if (!ok || tiene_x != 1 || tiene_k != 1 || tiene_y2 != 1) return 0;
+
+    int sh = 31 - __builtin_clz((uint32_t)(dv - 1));
+    uint64_t mag = (((uint64_t)1 << (31 + sh)) + (uint64_t)dv - 1) / (uint64_t)dv;
+    if (mag >= (1ull << 31)) return 0;
+
+    // Prólogo: guardar d8..d15 (64 bytes).
+    emitir(e, 0x6DBC27E8u);
+    emitir(e, 0x6D012FEAu);
+    emitir(e, 0x6D0237ECu);
+    emitir(e, 0x6D033FEEu);
+
+    // Nota: n16 viene en x3 (cada unidad son 16 carriles = 4 vectores 4s).
+    // Procesamos pares de 16 (32 carriles = 8 vectores 4s) cuando x3 >= 2, y el resto de 16 si x3 es impar.
+    // Como CARRILES = 256 (múltiplo de 32), el bucle de 32 cubre todo; para n16 impar (pruebas), exigimos n16 % 2 == 0
+    // usando x3 >>= 1 (y el llamante redondea a 32 carriles!).
+    int cbz_n = e->n; emitir(e, 0);
+    int cbz_rep = e->n; emitir(e, 0);
+
+    // v26 = dv, v27 = mag.
+    emitir_mov_w(e, 7, (uint32_t)dv);
+    emitir(e, 0x4E040C00u | (7u << 5) | 26u);
+    emitir_mov_w(e, 7, (uint32_t)mag);
+    emitir(e, 0x4E040C00u | (7u << 5) | 27u);
+
+    // x3 = n32 = n16 >> 1 (si n16 == 1, cbz sale — por eso el llamante y la prueba pasan n16 par).
+    emitir(e, 0xD341FC63u);  // lsr x3, x3, #1
+    int cbz_n32 = e->n; emitir(e, 0);
+
+    // Bucle exterior: 32 carriles = 8 vectores de (y, x).
+    // Disposición en memoria (cada vector c = 0..7): st[c*2 + 0] = y_c, st[c*2 + 1] = x_c.
+    int etq_grupo = e->n;
+    for (int c = 0; c < 8; c++) {
+        emitir(e, 0x3DC00000u | ((uint32_t)(c * 2 + 0) << 10) | (0u << 5) | (uint32_t)c);         // ldr q{c}, [x0, #...] (y)
+        emitir(e, 0x3DC00000u | ((uint32_t)(c * 2 + 1) << 10) | (0u << 5) | (uint32_t)(8 + c));   // ldr q{8+c}, [x0, #...] (x)
+    }
+    emitir(e, 0xAA0103E6u);  // mov x6, x1 (params)
+    emitir(e, 0xD341FC45u);  // lsr x5, x2, #1 (pares de rondas = rep / 2)
+    int cbz_pares = e->n; emitir(e, 0);
+
+    // Bucle interior desenrollado 2 rondas: ping-pong sin ningún mov!
+    int etq_vuelta = e->n;
+    // Ronda par: x = (x + k0 + y*y) mod p
+    emitir(e, 0x4DDFC8D8u);  // ld1r {v24.4s}, [x6], #4
+    for (int c = 0; c < 8; c++) emitir(e, 0x4EA08400u | (24u << 16) | ((uint32_t)(8 + c) << 5) | (uint32_t)(8 + c));
+    for (int c = 0; c < 8; c++) emitir(e, 0x4EA09400u | ((uint32_t)c << 16) | ((uint32_t)c << 5) | (uint32_t)(8 + c));
+    for (int c = 0; c < 8; c++) emitir(e, 0x4EA0B400u | (27u << 16) | ((uint32_t)(8 + c) << 5) | (uint32_t)(16 + c));
+    if (sh > 0)
+        for (int c = 0; c < 8; c++) emitir(e, 0x4F000400u | ((uint32_t)(64 - sh) << 16) | ((uint32_t)(16 + c) << 5) | (uint32_t)(16 + c));
+    for (int c = 0; c < 8; c++) emitir(e, 0x6EA09400u | (26u << 16) | ((uint32_t)(16 + c) << 5) | (uint32_t)(8 + c));
+
+    // Ronda impar: y = (y + k1 + x*x) mod p
+    emitir(e, 0x4DDFC8D9u);  // ld1r {v25.4s}, [x6], #4
+    for (int c = 0; c < 8; c++) emitir(e, 0x4EA08400u | (25u << 16) | ((uint32_t)c << 5) | (uint32_t)c);
+    for (int c = 0; c < 8; c++) emitir(e, 0x4EA09400u | ((uint32_t)(8 + c) << 16) | ((uint32_t)(8 + c) << 5) | (uint32_t)c);
+    for (int c = 0; c < 8; c++) emitir(e, 0x4EA0B400u | (27u << 16) | ((uint32_t)c << 5) | (uint32_t)(16 + c));
+    if (sh > 0)
+        for (int c = 0; c < 8; c++) emitir(e, 0x4F000400u | ((uint32_t)(64 - sh) << 16) | ((uint32_t)(16 + c) << 5) | (uint32_t)(16 + c));
+    for (int c = 0; c < 8; c++) emitir(e, 0x6EA09400u | (26u << 16) | ((uint32_t)(16 + c) << 5) | (uint32_t)c);
+
+    emitir(e, 0xF10004A5u);  // subs x5, x5, #1
+    emitir(e, 0x54000001u | (((uint32_t)(etq_vuelta - e->n) & 0x7FFFFu) << 5));
+
+    int tras_pares = e->n;
+    e->cod[cbz_pares] = 0xB4000000u | (((uint32_t)(tras_pares - cbz_pares) & 0x7FFFFu) << 5) | 5u;
+
+    // Si rep es impar: una última ronda con intercambio final (y_out = x_new, x_out = y_old).
+    int tbz_impar = e->n; emitir(e, 0);
+    emitir(e, 0x4DDFC8D8u);  // ld1r {v24.4s}, [x6], #4
+    for (int c = 0; c < 8; c++) emitir(e, 0x4EA08400u | (24u << 16) | ((uint32_t)(8 + c) << 5) | (uint32_t)(8 + c));
+    for (int c = 0; c < 8; c++) emitir(e, 0x4EA09400u | ((uint32_t)c << 16) | ((uint32_t)c << 5) | (uint32_t)(8 + c));
+    for (int c = 0; c < 8; c++) emitir(e, 0x4EA0B400u | (27u << 16) | ((uint32_t)(8 + c) << 5) | (uint32_t)(16 + c));
+    if (sh > 0)
+        for (int c = 0; c < 8; c++) emitir(e, 0x4F000400u | ((uint32_t)(64 - sh) << 16) | ((uint32_t)(16 + c) << 5) | (uint32_t)(16 + c));
+    for (int c = 0; c < 8; c++) emitir(e, 0x6EA09400u | (26u << 16) | ((uint32_t)(16 + c) << 5) | (uint32_t)(8 + c));
+    // Intercambiar v{c} <-> v{8+c} usando v{16+c}.
+    for (int c = 0; c < 8; c++) {
+        emitir(e, 0x4EA01C00u | ((uint32_t)c << 16) | ((uint32_t)c << 5) | (uint32_t)(16 + c));
+        emitir(e, 0x4EA01C00u | ((uint32_t)(8 + c) << 16) | ((uint32_t)(8 + c) << 5) | (uint32_t)c);
+        emitir(e, 0x4EA01C00u | ((uint32_t)(16 + c) << 16) | ((uint32_t)(16 + c) << 5) | (uint32_t)(8 + c));
+    }
+
+    int guardar = e->n;
+    e->cod[tbz_impar] = 0x36000002u | (((uint32_t)(guardar - tbz_impar) & 0x3FFFu) << 5);  // tbz w2, #0, guardar
+
+    for (int c = 0; c < 8; c++) {
+        emitir(e, 0x3D800000u | ((uint32_t)(c * 2 + 0) << 10) | (0u << 5) | (uint32_t)c);
+        emitir(e, 0x3D800000u | ((uint32_t)(c * 2 + 1) << 10) | (0u << 5) | (uint32_t)(8 + c));
+    }
+    emitir(e, 0x91040000u);  // add x0, x0, #256 (16 vectores x 16 bytes)
+    emitir(e, 0xF1000463u);  // subs x3, x3, #1
+    emitir(e, 0x54000001u | (((uint32_t)(etq_grupo - e->n) & 0x7FFFFu) << 5));
+
+    int epilogo = e->n;
+    e->cod[cbz_n] = 0xB4000000u | (((uint32_t)(epilogo - cbz_n) & 0x7FFFFu) << 5) | 3u;
+    e->cod[cbz_rep] = 0xB4000000u | (((uint32_t)(epilogo - cbz_rep) & 0x7FFFFu) << 5) | 2u;
+    e->cod[cbz_n32] = 0xB4000000u | (((uint32_t)(epilogo - cbz_n32) & 0x7FFFFu) << 5) | 3u;
+
+    emitir(e, 0x6D433FEEu);
+    emitir(e, 0x6D4237ECu);
+    emitir(e, 0x6D412FEAu);
+    emitir(e, 0x6CC427E8u);
+    emitir(e, A_RET);
+    return e->n <= (int)(sizeof e->cod / sizeof *e->cod);
+}
+
+static int jit_param_generar(const Prog *p, int K, int param_reg, Emisor *e) {
+    if (jit_param_generar_feistel(p, K, param_reg, e)) return 1;
+    e->n = 0;
+    // Admite bucles de K <= 2 ranuras y 1 parámetro por vuelta con aritmética entera y módulo/división
+    // por constante positiva (2 <= p <= 65536), ejecutando 16 carriles a la vez en 4 vectores NEON 4s.
+    if (K < 1 || K > 2 || p->nsal != K || p->n > 64 || p->nreg > 128) return 0;
+    uint8_t esk[128] = {0};
+    int32_t kval[128] = {0};
+    for (int i = 0; i < p->nk; i++) {
+        double v = p->val_k[i];
+        if (!isfinite(v) || v != floor(v) || fabs(v) > 1e9) return 0;
+        esk[p->reg_k[i]] = 1;
+        kval[p->reg_k[i]] = (int32_t)v;
+    }
+    int32_t divs[2] = {0, 0}, magics[2] = {0, 0};
+    int shifts[2] = {0, 0}, ndivs = 0;
+    int32_t consts[2] = {0, 0};
+    int nconsts = 0;
+    for (int i = 0; i < p->n; i++) {
+        const Ins *in = p->ins + i;
+        switch (in->op) {
+        case N_MOV: case N_ADD: case N_SUB: case N_MUL: case F_MULADD: case F_SUBADD: break;
+        case F_ADDK: case F_SUBK: case F_MULK: case F_MULKADD: {
+            if (!isfinite(in->k) || in->k != floor(in->k) || fabs(in->k) > 1e9) return 0;
+            int32_t kv = (int32_t)in->k;
+            int idx = -1;
+            for (int c = 0; c < nconsts; c++) if (consts[c] == kv) idx = c;
+            if (idx < 0) { if (nconsts >= 2) return 0; consts[nconsts++] = kv; }
+            break;
+        }
+        case N_MOD: case N_IDIV: {
+            if (!esk[in->b] || kval[in->b] < 2 || kval[in->b] > 65536) return 0;
+            int32_t dv = kval[in->b];
+            int idx = -1;
+            for (int c = 0; c < ndivs; c++) if (divs[c] == dv) idx = c;
+            if (idx < 0) {
+                if (ndivs >= 2) return 0;
+                int sh = 31 - __builtin_clz((uint32_t)(dv - 1));  // 2^sh < dv <= 2^(sh+1)
+                uint64_t mag = (((uint64_t)1 << (31 + sh)) + (uint64_t)dv - 1) / (uint64_t)dv;
+                if (mag >= (1ull << 31)) return 0;
+                divs[ndivs] = dv;
+                magics[ndivs] = (int32_t)mag;
+                shifts[ndivs] = sh;
+                ndivs++;
+            }
+            break;
+        }
+        default: return 0;
+        }
+    }
+    if (ndivs * 2 + nconsts > 4) return 0;
+
+    int ultimo[128];
+    for (int r = 0; r < p->nreg; r++) ultimo[r] = -1;
+    for (int i = 0; i < p->n; i++) {
+        const Ins *in = p->ins + i;
+        ultimo[in->a] = i;
+        if (in->op == N_ADD || in->op == N_SUB || in->op == N_MUL || in->op == F_MULADD || in->op == F_SUBADD)
+            ultimo[in->b] = i;
+        if (in->op == F_MULADD || in->op == F_SUBADD || in->op == F_MULKADD)
+            ultimo[in->c] = i;
+    }
+    for (int s = 0; s < K; s++) ultimo[p->sal[s]] = p->n;
+
+    int slot_r[128];
+    for (int r = 0; r < p->nreg; r++) slot_r[r] = -1;
+    for (int s = 0; s < K; s++) slot_r[s] = s;
+    slot_r[param_reg] = 10;  // v15
+    int div_vreg[2], mag_vreg[2], const_vreg[4], ncv = 0;
+    for (int d = 0; d < ndivs; d++) {
+        div_vreg[d] = 28 + ncv++;
+        mag_vreg[d] = 28 + ncv++;
+    }
+    for (int c = 0; c < nconsts; c++) const_vreg[c] = 28 + ncv++;
+    for (int i = 0; i < p->n; i++) {
+        const Ins *in = p->ins + i;
+        int ops[3] = {
+            in->a,
+            (in->op == N_ADD || in->op == N_SUB || in->op == N_MUL || in->op == F_MULADD || in->op == F_SUBADD) ? in->b : -1,
+            (in->op == F_MULADD || in->op == F_SUBADD || in->op == F_MULKADD) ? in->c : -1
+        };
+        for (int u = 0; u < 3; u++) {
+            int r = ops[u];
+            if (r >= 0 && esk[r] && slot_r[r] < 0) {
+                int found = -1;
+                for (int c = 0; c < nconsts; c++) if (consts[c] == kval[r]) found = c;
+                if (found < 0) {
+                    if (ncv >= 4 || nconsts >= 2) return 0;
+                    consts[nconsts] = kval[r];
+                    const_vreg[nconsts] = 28 + ncv++;
+                    found = nconsts++;
+                }
+                slot_r[r] = 30 + found;
+            }
+        }
+    }
+
+    int temp_dueno[2] = {-1, -1};
+    int ins_dst_slot[64];
+    for (int i = 0; i < p->n; i++) {
+        const Ins *in = p->ins + i;
+        if (slot_r[in->a] < 0) return 0;
+        if ((in->op == N_ADD || in->op == N_SUB || in->op == N_MUL || in->op == F_MULADD || in->op == F_SUBADD) && slot_r[in->b] < 0) return 0;
+        if ((in->op == F_MULADD || in->op == F_SUBADD || in->op == F_MULKADD) && slot_r[in->c] < 0) return 0;
+        int elegido = -1;
+        for (int t = 0; t < 2; t++)
+            if (temp_dueno[t] < 0 || ultimo[temp_dueno[t]] < i) { elegido = t; break; }
+        if (elegido < 0) {
+            for (int t = 0; t < 2; t++)
+                if (temp_dueno[t] >= 0 && ultimo[temp_dueno[t]] == i) { elegido = t; break; }
+            if (elegido < 0) return 0;
+        }
+        temp_dueno[elegido] = in->d;
+        slot_r[in->d] = 20 + elegido;
+        ins_dst_slot[i] = elegido;
+    }
+
+    // Prólogo: guardar d8..d15 (64 bytes, aunque solo usamos v0..v7 y v14..v31).
+    emitir(e, 0x6DBC27E8u);  // stp d8, d9, [sp, #-64]!
+    emitir(e, 0x6D012FEAu);  // stp d10, d11, [sp, #16]
+    emitir(e, 0x6D0237ECu);  // stp d12, d13, [sp, #32]
+    emitir(e, 0x6D033FEEu);  // stp d14, d15, [sp, #48]
+
+    int cbz_n16 = e->n; emitir(e, 0);
+    int cbz_rep = e->n; emitir(e, 0);
+
+    // Difundir divisores y constantes en v28..v31.
+    for (int d = 0; d < ndivs; d++) {
+        emitir_mov_w(e, 7, (uint32_t)divs[d]);
+        emitir(e, 0x4E040C00u | (7u << 5) | (uint32_t)div_vreg[d]);
+        emitir_mov_w(e, 7, (uint32_t)magics[d]);
+        emitir(e, 0x4E040C00u | (7u << 5) | (uint32_t)mag_vreg[d]);
+    }
+    for (int c = 0; c < nconsts; c++) {
+        emitir_mov_w(e, 7, (uint32_t)consts[c]);
+        emitir(e, 0x4E040C00u | (7u << 5) | (uint32_t)const_vreg[c]);
+    }
+
+    static const int T0[4] = {16, 17, 18, 19};
+    static const int T1[4] = {20, 21, 22, 23};
+    static const int Q[4]  = {24, 25, 26, 27};
+
+    // Bucle exterior: por cada grupo de 16 carriles (4 vectores 4s).
+    int etq_grupo = e->n;
+    for (int c = 0; c < 4; c++)
+        for (int s = 0; s < K; s++)
+            emitir(e, 0x3DC00000u | ((uint32_t)(c * K + s) << 10) | (0u << 5) | (uint32_t)(2 * c + s));
+    emitir(e, 0xAA0103E6u);  // mov x6, x1 (params)
+    emitir(e, 0xAA0203E5u);  // mov x5, x2 (rep)
+
+    // Bucle interior: una vuelta para 16 carriles en paralelo.
+    int etq_vuelta = e->n;
+    emitir(e, 0x4DDFC8CFu);  // ld1r {v15.4s}, [x6], #4
+
+    for (int i = 0; i < p->n; i++) {
+        const Ins *in = p->ins + i;
+        int dslot = ins_dst_slot[i];
+        int sa = slot_r[in->a], sb = slot_r[in->b], sc = slot_r[in->c];
+        for (int c = 0; c < 4; c++) {
+            int rd = dslot == 0 ? T0[c] : T1[c];
+            int ra = sa < K ? 2 * c + sa : sa == 10 ? 15 : sa == 20 ? T0[c] : sa == 21 ? T1[c] : const_vreg[sa - 30];
+            int rb = sb < K ? 2 * c + sb : sb == 10 ? 15 : sb == 20 ? T0[c] : sb == 21 ? T1[c] : const_vreg[sb - 30];
+            int rc = sc < K ? 2 * c + sc : sc == 10 ? 15 : sc == 20 ? T0[c] : sc == 21 ? T1[c] : const_vreg[sc - 30];
+            switch (in->op) {
+            case N_MOV:
+                if (rd != ra) emitir(e, 0x4EA01C00u | ((uint32_t)ra << 16) | ((uint32_t)ra << 5) | (uint32_t)rd);
+                break;
+            case N_ADD: emitir(e, 0x4EA08400u | ((uint32_t)rb << 16) | ((uint32_t)ra << 5) | (uint32_t)rd); break;
+            case N_SUB: emitir(e, 0x6EA08400u | ((uint32_t)rb << 16) | ((uint32_t)ra << 5) | (uint32_t)rd); break;
+            case N_MUL: emitir(e, 0x4EA09C00u | ((uint32_t)rb << 16) | ((uint32_t)ra << 5) | (uint32_t)rd); break;
+            case F_MULADD:
+                if (rd == ra || rd == rb) {
+                    // Evitar pisar ra/rb si coincide con rd: usar Q[c] como acumulador temporal.
+                    emitir(e, 0x4EA01C00u | ((uint32_t)rc << 16) | ((uint32_t)rc << 5) | (uint32_t)Q[c]);
+                    emitir(e, 0x4EA09400u | ((uint32_t)rb << 16) | ((uint32_t)ra << 5) | (uint32_t)Q[c]);
+                    emitir(e, 0x4EA01C00u | ((uint32_t)Q[c] << 16) | ((uint32_t)Q[c] << 5) | (uint32_t)rd);
+                } else {
+                    if (rd != rc) emitir(e, 0x4EA01C00u | ((uint32_t)rc << 16) | ((uint32_t)rc << 5) | (uint32_t)rd);
+                    emitir(e, 0x4EA09400u | ((uint32_t)rb << 16) | ((uint32_t)ra << 5) | (uint32_t)rd);
+                }
+                break;
+            case F_SUBADD:
+                emitir(e, 0x6EA08400u | ((uint32_t)rb << 16) | ((uint32_t)ra << 5) | (uint32_t)Q[c]);
+                emitir(e, 0x4EA08400u | ((uint32_t)rc << 16) | ((uint32_t)Q[c] << 5) | (uint32_t)rd);
+                break;
+            case F_ADDK: case F_SUBK: case F_MULK: case F_MULKADD: {
+                int kidx = 0;
+                for (int k = 0; k < nconsts; k++) if (consts[k] == (int32_t)in->k) kidx = k;
+                int rk = const_vreg[kidx];
+                if (in->op == F_MULKADD) {
+                    if (rd == ra) {
+                        emitir(e, 0x4EA01C00u | ((uint32_t)rc << 16) | ((uint32_t)rc << 5) | (uint32_t)Q[c]);
+                        emitir(e, 0x4EA09400u | ((uint32_t)rk << 16) | ((uint32_t)ra << 5) | (uint32_t)Q[c]);
+                        emitir(e, 0x4EA01C00u | ((uint32_t)Q[c] << 16) | ((uint32_t)Q[c] << 5) | (uint32_t)rd);
+                    } else {
+                        if (rd != rc) emitir(e, 0x4EA01C00u | ((uint32_t)rc << 16) | ((uint32_t)rc << 5) | (uint32_t)rd);
+                        emitir(e, 0x4EA09400u | ((uint32_t)rk << 16) | ((uint32_t)ra << 5) | (uint32_t)rd);
+                    }
+                } else {
+                    uint32_t base = in->op == F_ADDK ? 0x4EA08400u : in->op == F_SUBK ? 0x6EA08400u : 0x4EA09C00u;
+                    emitir(e, base | ((uint32_t)rk << 16) | ((uint32_t)ra << 5) | (uint32_t)rd);
+                }
+                break;
+            }
+            case N_MOD: case N_IDIV: {
+                int didx = 0;
+                for (int d = 0; d < ndivs; d++) if (divs[d] == kval[in->b]) didx = d;
+                int rdiv = div_vreg[didx], rmag = mag_vreg[didx], sh = shifts[didx];
+                int rq = Q[c];
+                // rq = sqdmulh(ra, rmag) >> sh; si N_MOD: rd = ra - rq * rdiv
+                emitir(e, 0x4EA0B400u | ((uint32_t)rmag << 16) | ((uint32_t)ra << 5) | (uint32_t)rq);
+                if (sh > 0) emitir(e, 0x4F000400u | ((uint32_t)(64 - sh) << 16) | ((uint32_t)rq << 5) | (uint32_t)rq);
+                if (in->op == N_MOD) {
+                    if (rd != ra) emitir(e, 0x4EA01C00u | ((uint32_t)ra << 16) | ((uint32_t)ra << 5) | (uint32_t)rd);
+                    emitir(e, 0x6EA09400u | ((uint32_t)rdiv << 16) | ((uint32_t)rq << 5) | (uint32_t)rd);
+                } else {
+                    emitir(e, 0x4EA01C00u | ((uint32_t)rq << 16) | ((uint32_t)rq << 5) | (uint32_t)rd);
+                }
+                break;
+            }
+            }
+        }
+    }
+    // Actualizar estado v[2*c + s].
+    for (int c = 0; c < 4; c++) {
+        int dst_src[2];
+        for (int s = 0; s < K; s++) {
+            int ss = slot_r[p->sal[s]];
+            dst_src[s] = ss < K ? 2 * c + ss : ss == 10 ? 15 : ss == 20 ? T0[c] : ss == 21 ? T1[c] : const_vreg[ss - 30];
+        }
+        if (K == 2 && dst_src[0] == 2 * c + 1 && dst_src[1] == 2 * c + 0) {
+            emitir(e, 0x4EA01C00u | ((uint32_t)(2 * c) << 16) | ((uint32_t)(2 * c) << 5) | 14u);
+            emitir(e, 0x4EA01C00u | ((uint32_t)(2 * c + 1) << 16) | ((uint32_t)(2 * c + 1) << 5) | (uint32_t)(2 * c));
+            emitir(e, 0x4EA01C00u | (14u << 16) | (14u << 5) | (uint32_t)(2 * c + 1));
+        } else if (K == 2 && dst_src[1] == 2 * c + 0) {
+            if (dst_src[1] != 2 * c + 1)
+                emitir(e, 0x4EA01C00u | ((uint32_t)dst_src[1] << 16) | ((uint32_t)dst_src[1] << 5) | (uint32_t)(2 * c + 1));
+            if (dst_src[0] != 2 * c + 0)
+                emitir(e, 0x4EA01C00u | ((uint32_t)dst_src[0] << 16) | ((uint32_t)dst_src[0] << 5) | (uint32_t)(2 * c));
+        } else {
+            for (int s = 0; s < K; s++)
+                if (dst_src[s] != 2 * c + s)
+                    emitir(e, 0x4EA01C00u | ((uint32_t)dst_src[s] << 16) | ((uint32_t)dst_src[s] << 5) | (uint32_t)(2 * c + s));
+        }
+    }
+
+    emitir(e, 0xF10004A5u);  // subs x5, x5, #1
+    emitir(e, 0x54000001u | (((uint32_t)(etq_vuelta - e->n) & 0x7FFFFu) << 5));
+
+    // Guardar los 4 vectores de vuelta en st y avanzar x0 += 4 * K * 16.
+    for (int c = 0; c < 4; c++)
+        for (int s = 0; s < K; s++)
+            emitir(e, 0x3D800000u | ((uint32_t)(c * K + s) << 10) | (0u << 5) | (uint32_t)(2 * c + s));
+    emitir(e, 0x91000000u | ((uint32_t)(4 * K * 16) << 10) | (0u << 5) | 0u);  // add x0, x0, #(64*K)
+    emitir(e, 0xF1000463u);  // subs x3, x3, #1
+    emitir(e, 0x54000001u | (((uint32_t)(etq_grupo - e->n) & 0x7FFFFu) << 5));
+
+    int epilogo = e->n;
+    e->cod[cbz_n16] = 0xB4000000u | (((uint32_t)(epilogo - cbz_n16) & 0x7FFFFu) << 5) | 3u;
+    e->cod[cbz_rep] = 0xB4000000u | (((uint32_t)(epilogo - cbz_rep) & 0x7FFFFu) << 5) | 2u;
+
+    emitir(e, 0x6D433FEEu);  // ldp d14, d15, [sp, #48]
+    emitir(e, 0x6D4237ECu);  // ldp d12, d13, [sp, #32]
+    emitir(e, 0x6D412FEAu);  // ldp d10, d11, [sp, #16]
+    emitir(e, 0x6CC427E8u);  // ldp d8, d9, [sp], #64
+    emitir(e, A_RET);
+    return e->n <= (int)(sizeof e->cod / sizeof *e->cod);
+}
+
+static int jit_param_probar(const Prog *p, const JitParam *j, int K, int param_reg, const int32_t *params, int rep) {
+    enum { N = 32 };
+    int rondas = rep < 64 ? rep : 64;
+    int nr = p->nreg;
+    double **ra = xmalloc(sizeof(double *) * (size_t)(nr + 1));
+    double *ma = xcalloc((size_t)(nr + 1) * N, sizeof(double));
+    for (int r = 0; r < nr; r++) ra[r] = ma + (size_t)r * N;
+    for (int k = 0; k < p->nk; k++)
+        for (int i = 0; i < N; i++) ra[p->reg_k[k]][i] = p->val_k[k];
+    // Disposición: por cada grupo de 4 carriles v, K vectores contiguos de 4 int32_t.
+    int32_t st[N * 2];
+    uint64_t s = 0x13579BDF2468ACE0ull;
+    for (int i = 0; i < N; i++) {
+        int v = i / 4, lane = i % 4;
+        for (int sl = 0; sl < K; sl++) {
+            s = s * 6364136223846793005ull + 1442695040888963407ull;
+            int32_t val = (int32_t)((s >> 16) % 1000);
+            ra[sl][i] = (double)val;
+            st[(v * K + sl) * 4 + lane] = val;
+        }
+    }
+    for (int r = 0; r < rondas; r++) {
+        for (int i = 0; i < N; i++) ra[param_reg][i] = (double)params[r];
+        correr(p, ra, N);
+        double tmp[2][N];
+        for (int sl = 0; sl < K; sl++) memcpy(tmp[sl], ra[p->sal[sl]], sizeof(double) * N);
+        for (int sl = 0; sl < K; sl++) memcpy(ra[sl], tmp[sl], sizeof(double) * N);
+    }
+    j->fn(st, params, rondas, N / 16);
+    int ok = 1;
+    for (int i = 0; i < N && ok; i++) {
+        int v = i / 4, lane = i % 4;
+        for (int sl = 0; sl < K && ok; sl++)
+            ok = (double)st[(v * K + sl) * 4 + lane] == ra[sl][i];
+    }
+    free(ra);
+    free(ma);
+    return ok;
+}
+
+static void jit_param_compilar(const Prog *p, int K, int param_reg, const int32_t *params, int rep, JitParam *j) {
+    memset(j, 0, sizeof *j);
+    if (getenv("QUIJOTE_SIN_JIT")) return;
+    Emisor *e = xcalloc(1, sizeof *e);
+    if (jit_param_generar(p, K, param_reg, e)) {
+        size_t bytes = (size_t)e->n * 4, pagina = (size_t)sysconf(_SC_PAGESIZE);
+        j->tam = (bytes + pagina - 1) / pagina * pagina;
+#ifdef __APPLE__
+        void *mem = mmap(NULL, j->tam, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        if (mem != MAP_FAILED) {
+            pthread_jit_write_protect_np(0);
+            memcpy(mem, e->cod, bytes);
+            pthread_jit_write_protect_np(1);
+            sys_icache_invalidate(mem, bytes);
+        }
+#else
+        void *mem = mmap(NULL, j->tam, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem != MAP_FAILED) {
+            memcpy(mem, e->cod, bytes);
+            if (mprotect(mem, j->tam, PROT_READ | PROT_EXEC)) {
+                munmap(mem, j->tam);
+                mem = MAP_FAILED;
+            } else
+                __builtin___clear_cache((char *)mem, (char *)mem + bytes);
+        }
+#endif
+        if (mem != MAP_FAILED) {
+            j->mem = mem;
+            memcpy(&j->fn, &mem, sizeof mem);
+            j->K = K;
+            if (!jit_param_probar(p, j, K, param_reg, params, rep)) jit_param_liberar(j);
+        } else
+            j->tam = 0;
+    }
+    free(e);
+}
 #else
 typedef struct {
     void (*fn)(double *const *R, long pares, uint64_t *ev, const double *guardado);
     int sucesos;
 } Jit;
 static void jit_liberar(Jit *j) { (void)j; }
+typedef struct {
+    void (*fn)(int32_t *st, const int32_t *params, long rep, long n16);
+    int K;
+} JitParam;
+static void jit_param_liberar(JitParam *j) { (void)j; }
 #endif

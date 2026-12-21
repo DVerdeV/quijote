@@ -122,6 +122,7 @@ const Fuente *puente_fuente(Puente *p, Obj *fuente);
 // Intenta dibujar la página entera con el intérprete vectorial. Devuelve 1 si lo hizo (imagen en `out`),
 // 0 si la página no es para él (contenido corriente, o con operadores que no cubre).
 int motor_dibujar(Doc *d, Puente *puente, const Pagina *p, const Geo *g, Imagen *out);
+void motor_cerrar(void);
 
 Puente *puente_nuevo(Doc *d, const char *ruta);
 void puente_liberar(Puente *p);

@@ -661,9 +661,10 @@ static Obj *xref_tabla(Doc *d, int64_t pos) {
             while (p < fin && es_blanco(*p)) p++;
             if (p >= fin) goto fin;
             int tipo = *p++;
-            if (tipo == 'n')
-                xref_poner(d, ini + k, (uint64_t)off << 2 | X_FICHERO);
-            else if (tipo == 'f')
+            if (tipo == 'n') {
+                if (!e1 || off < 0 || off >= (double)(INT64_MAX >> 2) || !isfinite(off)) goto fin;
+                xref_poner(d, ini + k, ((uint64_t)(int64_t)off << 2) | X_FICHERO);
+            } else if (tipo == 'f')
                 xref_poner(d, ini + k, X_LIBRE);
             else
                 goto fin;

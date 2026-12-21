@@ -37,10 +37,10 @@ enum {
     C_GUARDAR, C_RESTAURAR, C_MATRIZ, C_ANCHO, C_REMATE, C_UNION, C_INGLETE, C_GUIONES, C_RELLENO, C_TRAZO, C_MOVER,
     C_LINEA, C_CURVA, C_CURVA_V, C_CURVA_Y, C_CERRAR, C_RECT, C_PINTAR, C_RECORTE, C_TEXTO_INI, C_TEXTO_FIN, C_FUENTE,
     C_TD, C_TD_INTERLINEA, C_TM, C_T_SALTO, C_TC, C_TW, C_TZ, C_TL, C_TS, C_TR, C_CADENA, C_AJUSTE, C_ESTADO_EXT,
-    C_SOMBRA, C_OBJETO, C_PATRON
+    C_SOMBRA, C_OBJETO, C_PATRON, C_PUNTO
 };
 // Operandos numéricos de cada instrucción (C_GUIONES lleva además su lista).
-static const uint8_t NARGS[] = {0, 0, 6, 1, 1, 1, 1, 2, 3, 3, 2, 2, 6, 4, 4, 0, 4, 1, 1, 0, 0, 2, 2, 2, 6, 0, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1};
+static const uint8_t NARGS[] = {0, 0, 6, 1, 1, 1, 1, 2, 3, 3, 2, 2, 6, 4, 4, 0, 4, 1, 1, 0, 0, 2, 2, 2, 6, 0, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 2};
 // C_PINTAR: bit 0 rellena, bit 1 traza, bit 2 par-impar, bit 3 cierra antes.
 enum { P_RELLENA = 1, P_TRAZA = 2, P_PAR_IMPAR = 4, P_CIERRA = 8 };
 
@@ -139,8 +139,18 @@ static void traducir(Motor *m, Codigo *c, const uint8_t *texto, size_t n, int en
                 if (o[0] == 'S' || o[0] == 's' || o[0] == 'B' || o[0] == 'b') modo |= P_TRAZA;
                 if (l == 2) modo |= P_PAR_IMPAR;
                 if (o[0] == 's' || o[0] == 'b') modo |= P_CIERRA;
-                v[0] = modo;
-                op = C_PINTAR;
+                // Fundir «x y m x y l S» (trazo de longitud cero) en una sola instrucción C_PUNTO(x, y).
+                if (modo == P_TRAZA && c->ops.n >= 2 && c->ops.v[c->ops.n - 2] == C_MOVER &&
+                    c->ops.v[c->ops.n - 1] == C_LINEA && c->args.n >= 4 &&
+                    c->args.v[c->args.n - 4] == c->args.v[c->args.n - 2] &&
+                    c->args.v[c->args.n - 3] == c->args.v[c->args.n - 1]) {
+                    c->ops.n--;
+                    c->ops.v[c->ops.n - 1] = C_PUNTO;
+                    c->args.n -= 2;
+                } else {
+                    v[0] = modo;
+                    op = C_PINTAR;
+                }
             } else if (ES("BT")) {
                 op = C_TEXTO_INI;
             } else if (ES("ET")) {
@@ -317,12 +327,16 @@ enum { PRIM_MAX = 12 << 20 };
 
 typedef struct {
     Mat ctm;
+    double escala;  // mat_escala(ctm), cacheada al cambiar ctm
     float rell[3], traz[3], alfa_rell, alfa_traz;
     int patron;  // recurso del patrón de relleno, o -1
     double ancho, inglete, guiones[16], fase;
     int remate, union_, nguiones;
+    int clip_rect_on;
+    double clip_rect[4];  // [x0, y0, x1, y1] en píxeles si hay recorte rectangular activo
     // Texto (también lo guarda q, como en MuPDF).
     int fuente;
+    const Fuente *fuente_ptr;
     double cuerpo, tc, tw, tz, tl, ts;
     int tr;
 } Estado;
@@ -333,6 +347,16 @@ typedef struct {
     uint8_t cerrado;
 } Sub;
 
+typedef struct {
+    Textura t;
+    int x0, y0;
+    int prestada;
+} TexRef;
+
+typedef struct {
+    float x, y;
+} Punto;
+
 struct Motor {
     Doc *d;
     Puente *puente;
@@ -340,6 +364,8 @@ struct Motor {
     const Geo *geo;
     Lienzo lienzo;
     int contar;  // pasada de tanteo: no se pinta, solo se mide lo pesada que es la página
+    int en_forma;  // > 0: renderizando un Form XObject sobre fondo transparente
+    Obj *recursos_forma;  // /Resources propios del Form XObject (si en_forma)
     // Recursos.
     Recurso *rec;
     int nrec, crec;
@@ -367,8 +393,33 @@ struct Motor {
     const char *motivo;
     // Lo que hace pesada una página.
     double segmentos, finos, guiones_est, texturas;
+    int recortes;
+    // Recorte no rectangular en curso (máscara 4x4 por píxel + congelación de anillos).
+    struct {
+        int activo, vacio, npila_ini;
+        int bx0, by0, bx1, by1;
+        uint16_t *mask;
+        float *acc;
+        uint8_t *cov;
+        int *rx0, *rx1;  // rango vivo [rx0[y], rx1[y]) por fila, en L1
+        int pend;
+        float pend_rgb[3];
+    } rec_msk;
+    // Curvas Bézier diferidas cuando el camino actual es solo `m` seguido de <= 16 `c` (permite detectar
+    // círculos exactos en recortes sin aplanar 200 vértices por círculo).
+    double curvas_pend[16][6];
+    int ncurvas;
+    // Lote de trazos de longitud cero con remate redondo (discos del mismo color/radio en máscara 4x4).
+    struct {
+        int activo;
+        float rgb[3], r;
+        double cr[4];
+        VEC(Punto) v;
+        uint16_t *mask;
+        int bx0, by0, bx1, by1;
+    } puntos;
     // Texturas a pantalla completa pedidas durante el lote (se liberan al acabarlo).
-    VEC(Textura) tex;
+    VEC(TexRef) tex;
     // Última banda discontinua pendiente (para reconciliar fronteras contiguas redondeadas).
     struct {
         int activa;
@@ -404,7 +455,7 @@ static int recurso(Motor *m, int clase, const Token *nombre) {
     for (int i = 0; i < m->nrec; i++)
         if (m->rec[i].clase == clase && !strcmp(m->rec[i].nombre, nom)) res = i;
     if (res < 0 && m->nrec < m->crec) {
-        Obj *o = dic_get(m->d, dic_get(m->d, m->pagina->recursos, DIC_RECURSO[clase]), nom);
+        Obj *o = dic_get(m->d, dic_get(m->d, m->en_forma ? m->recursos_forma : m->pagina->recursos, DIC_RECURSO[clase]), nom);
         if (o) {
             Recurso *r = m->rec + m->nrec;
             r->clase = clase;
@@ -454,7 +505,11 @@ static inline void *primitiva(Motor *m, int tipo, int regla, double y0, double y
 static inline void emitir_caja(Motor *m, double x0, double y0, double x1, double y1, const float *rgb, float alfa) {
     if (x0 > x1) { double t = x0; x0 = x1; x1 = t; }
     if (y0 > y1) { double t = y0; y0 = y1; y1 = t; }
-    if (x1 <= 0 || x0 >= m->lienzo.w || !(alfa > 0)) return;
+    if (m->e.clip_rect_on) {
+        x0 = fmax(x0, m->e.clip_rect[0]); y0 = fmax(y0, m->e.clip_rect[1]);
+        x1 = fmin(x1, m->e.clip_rect[2]); y1 = fmin(y1, m->e.clip_rect[3]);
+    }
+    if (x1 <= x0 || y1 <= y0 || x1 <= 0 || x0 >= m->lienzo.w || !(alfa > 0)) return;
     double *d = primitiva(m, PR_CAJA, 0, y0, y1, rgb, alfa, 4 * sizeof(double));
     if (!d) return;
     d[0] = x0;
@@ -576,7 +631,8 @@ static inline void pintar(Motor *m, Lienzo *l, int f0, int f1, const Cab *c) {
     case PR_TEXTURA: {
         size_t idx;
         memcpy(&idx, datos, sizeof idx);
-        pintar_textura(l, f0, f1, m->tex.v[idx].px, m->tex.v[idx].n, c->alfa);
+        const TexRef *tr = m->tex.v + idx;
+        pintar_textura_en(l, f0, f1, tr->t.px, tr->t.w, tr->t.h, tr->t.n, tr->x0, tr->y0, c->alfa);
         break;
     }
     }
@@ -676,7 +732,8 @@ static void rasterizar(Motor *m) {
     p->largas.n = 0;
     p->orden = 0;
     p->bytes = 0;
-    for (size_t i = 0; i < m->tex.n; i++) free(m->tex.v[i].px);
+    for (size_t i = 0; i < m->tex.n; i++)
+        if (!m->tex.v[i].prestada) free(m->tex.v[i].t.px);
     m->tex.n = 0;
     m->t_pintar += reloj() - t0;
 }
@@ -712,6 +769,8 @@ typedef struct {
     double ax, ay, bx, by, w0, w1, largo;
     int f0, f1;
 } Aguja;
+
+typedef VEC(Aguja) AgujaVec;
 
 typedef struct {
     const Motor *m;
@@ -840,16 +899,187 @@ static void tarea_rast_agujas(void *datos, size_t b) {
     free(plano);
 }
 
+// Descompone un contorno largo unido por puentes de ida y vuelta (aristas A->B canceladas por B->A bajo
+// la regla de vueltas no nula) en sus lazos elementales de 3 o 4 vértices, si todos son agujas finas del
+// mismo sentido de giro. Devuelve 1 si el contorno entero quedó descompuesto sin resto.
+static int descomponer_puentes_sub(const float *pts, const double *exactos, int ini, int n, int h,
+                                   AgujaVec *out, uint32_t *cnt, int *signo, uint32_t *nfinos) {
+    if (n < 6) return 0;
+    VEC(double) st = {0};
+    int ok = 1;
+    // Recorrer los n vértices más el cierre al primero.
+    for (int step = 0; step <= n && ok; step++) {
+        int idx = ini + (step < n ? step : 0);
+        double vx = exactos ? exactos[2 * idx] : pts[2 * idx];
+        double vy = exactos ? exactos[2 * idx + 1] : pts[2 * idx + 1];
+        size_t top = st.n / 2;
+        // Ignorar vértice repetido consecutivo.
+        if (top >= 1 && fabs(vx - st.v[2 * (top - 1)]) < 1e-4 && fabs(vy - st.v[2 * (top - 1) + 1]) < 1e-4)
+            continue;
+        // Cancelar espuela / puente de ida y vuelta (A -> B -> A).
+        if (top >= 2 && fabs(vx - st.v[2 * (top - 2)]) < 1e-4 && fabs(vy - st.v[2 * (top - 2) + 1]) < 1e-4) {
+            st.n -= 2;
+            continue;
+        }
+        // ¿Cierra un triángulo o cuadrilátero elemental con st[top - 3] o st[top - 4]?
+        int m = 0;
+        if (top >= 3 && fabs(vx - st.v[2 * (top - 3)]) < 1e-4 && fabs(vy - st.v[2 * (top - 3) + 1]) < 1e-4)
+            m = 3;
+        else if (top >= 4 && fabs(vx - st.v[2 * (top - 4)]) < 1e-4 && fabs(vy - st.v[2 * (top - 4) + 1]) < 1e-4)
+            m = 4;
+        if (m) {
+            const double *p = st.v + 2 * (top - (size_t)m);
+            double area = 0, per = 0, minimo = INFINITY;
+            int corto = 0;
+            for (int k = 0; k < m; k++) {
+                int nxt = k + 1 < m ? k + 1 : 0;
+                double dx = p[2 * nxt] - p[2 * k], dy = p[2 * nxt + 1] - p[2 * k + 1];
+                area += p[2 * k] * p[2 * nxt + 1] - p[2 * nxt] * p[2 * k + 1];
+                double l = sqrt(dx * dx + dy * dy);
+                per += l;
+                if (l < minimo) { minimo = l; corto = k; }
+            }
+            int sg = area > 0 ? 1 : area < 0 ? -1 : 0;
+            if (sg && *signo && sg != *signo) { ok = 0; break; }
+            if (sg) *signo = sg;
+            double aabs = fabs(area) * 0.5;
+            if (!(per > 0 && 2.0 * aabs / per < FINO_RELLENO)) { ok = 0; break; }
+            (*nfinos)++;
+            const double *u = p + 2 * corto, *v = p + 2 * ((corto + 1) % m);
+            double ax = (u[0] + v[0]) * 0.5, ay = (u[1] + v[1]) * 0.5, bx, by;
+            if (m == 3) {
+                const double *w = p + 2 * ((corto + 2) % 3);
+                bx = w[0]; by = w[1];
+            } else {
+                const double *w = p + 2 * ((corto + 2) % 4), *z = p + 2 * ((corto + 3) % 4);
+                bx = (w[0] + z[0]) * 0.5; by = (w[1] + z[1]) * 0.5;
+            }
+            double dx = bx - ax, dy = by - ay, largo = sqrt(dx * dx + dy * dy);
+            if (largo > 0) {
+                double w0 = m == 3 ? 2.0 * aabs / largo : aabs / largo;
+                double w1 = m == 3 ? 0.0 : w0;
+                double r = fmax(w0, w1);
+                int f0 = (int)floor(fmin(ay, by) - r), f1 = (int)ceil(fmax(ay, by) + r);
+                if (f1 <= f0) f1 = f0 + 1;
+                if (f0 < 0) f0 = 0;
+                if (f1 > h) f1 = h;
+                if (f0 < f1) {
+                    Aguja ag = {ax, ay, bx, by, w0, w1, largo, f0, f1};
+                    vec_push(*out, ag);
+                    int b0 = f0 / ALTO_BIN_AGUJA, b1 = (f1 - 1) / ALTO_BIN_AGUJA;
+                    for (int b = b0; b <= b1; b++) cnt[b]++;
+                }
+            }
+            // Dejar el vértice de cierre en la cima para cancelar el puente de vuelta.
+            st.n = 2 * (top - (size_t)m + 1);
+            continue;
+        }
+        vec_hueco(st, 2);
+        st.v[st.n++] = vx;
+        st.v[st.n++] = vy;
+    }
+    int limpio = ok && st.n <= 2;
+    free(st.v);
+    return limpio;
+}
+
+typedef struct {
+    const Motor *m;
+    int ns, nt, h, nbandas;
+    AgujaVec outs[64];
+    uint32_t *cuentas;
+    int signos[64], ok[64];
+    uint32_t nfinos[64];
+} ExtPuentes;
+
+static void tarea_ext_puentes(void *datos, size_t tid) {
+    ExtPuentes *ep = datos;
+    const Motor *m = ep->m;
+    int i0 = (int)((int64_t)ep->ns * (int64_t)tid / ep->nt);
+    int i1 = (int)((int64_t)ep->ns * (int64_t)(tid + 1) / ep->nt);
+    const Sub *subs = m->subs.v;
+    const float *pts = m->pts.v;
+    const double *exactos = m->con_exactos ? m->exactos.v : NULL;
+    uint32_t *cnt = ep->cuentas + tid * (size_t)ep->nbandas;
+    int sg = 0, ok = 1;
+    uint32_t nf = 0;
+    for (int i = i0; i < i1 && ok; i++) {
+        if (subs[i].rect == 2) { ok = 0; break; }
+        int ini = subs[i].ini, n = subs[i + 1].ini - ini;
+        if (n < 3) continue;
+        if (!descomponer_puentes_sub(pts, exactos, ini, n, ep->h, ep->outs + tid, cnt, &sg, &nf)) ok = 0;
+    }
+    ep->signos[tid] = sg;
+    ep->ok[tid] = ok;
+    ep->nfinos[tid] = nf;
+}
+
+static void puntos_revelar(Motor *m);
+
+typedef struct {
+    Lienzo *l;
+    const Sub *subs;
+    const float *pts;
+    int ns, nbandas;
+    double r;  // > 0: marcos (trazo fino); 0: relleno
+    float rgb[3], alfa;
+} CajasPar;
+
+static void tarea_cajas_par(void *datos, size_t k) {
+    CajasPar *cp = datos;
+    int h = cp->l->h, w = cp->l->w;
+    int f0 = (int)((int64_t)h * (int64_t)k / cp->nbandas);
+    int f1 = (int)((int64_t)h * (int64_t)(k + 1) / cp->nbandas);
+    if (f0 >= f1) return;
+    const Sub *subs = cp->subs;
+    const float *pts = cp->pts;
+    double r = cp->r;
+    float alfa = cp->alfa;
+    const float *rgb = cp->rgb;
+    int ns = cp->ns;
+    float rf = (float)r, f0f = (float)f0, f1f = (float)f1, wf = (float)w;
+    if (r > 0) {
+        for (int i = 0; i < ns; i++) {
+            const float *p = pts + 2 * (size_t)subs[i].ini;
+            float ax = p[0], ay = p[1], bx = p[2], by = p[3];
+            float y0 = ay < by ? ay : by, y1 = ay > by ? ay : by;
+            if (y1 + rf <= f0f || y0 - rf >= f1f) continue;
+            float x0 = ax < bx ? ax : bx, x1 = ax > bx ? ax : bx;
+            if (x1 + rf <= 0.0f || x0 - rf >= wf) continue;
+            if ((double)x1 - x0 <= 2.0 * r || (double)y1 - y0 <= 2.0 * r) {
+                pintar_caja(cp->l, f0, f1, x0 - r, y0 - r, x1 + r, y1 + r, rgb, alfa);
+            } else {
+                pintar_caja(cp->l, f0, f1, x0 - r, y0 - r, x1 + r, y0 + r, rgb, alfa);
+                pintar_caja(cp->l, f0, f1, x0 - r, y1 - r, x1 + r, y1 + r, rgb, alfa);
+                pintar_caja(cp->l, f0, f1, x0 - r, y0 + r, x0 + r, y1 - r, rgb, alfa);
+                pintar_caja(cp->l, f0, f1, x1 - r, y0 + r, x1 + r, y1 - r, rgb, alfa);
+            }
+        }
+    } else {
+        for (int i = 0; i < ns; i++) {
+            const float *p = pts + 2 * (size_t)subs[i].ini;
+            float ax = p[0], ay = p[1], bx = p[2], by = p[3];
+            float y0 = ay < by ? ay : by, y1 = ay > by ? ay : by;
+            if (y1 <= f0f || y0 >= f1f) continue;
+            float x0 = ax < bx ? ax : bx, x1 = ax > bx ? ax : bx;
+            if (x1 <= 0.0f || x0 >= wf) continue;
+            pintar_caja(cp->l, f0, f1, x0, y0, x1, y1, rgb, alfa);
+        }
+    }
+}
+
 static void rellenar(Motor *m, int par_impar) {
     const Estado *e = &m->e;
     int ns = (int)m->subs.n;
     float alfa = e->alfa_rell;
-    m->segmentos += (double)m->subs.v[ns].ini;
+    int npts_tot = m->subs.v[ns].ini;
+    m->segmentos += (double)npts_tot;
     if (m->contar) {
-        // Tanteo: solo interesa cuántos contornos son más finos que un píxel.
+        // Tanteo: contar contornos finos (tanto sueltos de 3/4 vértices como contornos largos con puentes).
         for (int i = 0; i < ns; i++) {
             int n;
             const double *p = contorno(m, i, &n);
+            if (n > 16 && npts_tot >= 12000) { m->finos += n / 4; continue; }
             if (n != 3 && n != 4) continue;
             double area = 0, per = 0;
             for (int k = 0, j = n - 1; k < n; j = k++) {
@@ -859,6 +1089,101 @@ static void rellenar(Motor *m, int par_impar) {
             if (per > 0 && fabs(area) / per < FINO_RELLENO) m->finos++;
         }
         return;
+    }
+    if (m->puntos.activo) puntos_revelar(m);
+    if (m->rec_msk.activo) {
+        if (m->rec_msk.vacio) return;
+        // Relleno opaco que cubre toda la caja viva del recorte: diferir hasta el siguiente recorte (congelación de anillos).
+        if (alfa >= 1.0f && ns == 1 && m->con_exactos) {
+            const double *p = m->exactos.v;
+            int diag = m->subs.v[0].rect == 2 ? 2 : 4;
+            if (diag == 2 || giro_rectangulo(p, (int)(m->exactos.n / 2))) {
+                const double *q = p + diag;
+                if (fmin(p[0], q[0]) <= m->rec_msk.bx0 && fmin(p[1], q[1]) <= m->rec_msk.by0 &&
+                    fmax(p[0], q[0]) >= m->rec_msk.bx1 && fmax(p[1], q[1]) >= m->rec_msk.by1) {
+                    m->rec_msk.pend = 1;
+                    memcpy(m->rec_msk.pend_rgb, e->rell, sizeof m->rec_msk.pend_rgb);
+                    return;
+                }
+            }
+        }
+        m->motivo = "relleno parcial bajo recorte";
+        return;
+    }
+    // Camino paralelo para contornos grandes unidos por puentes de ida y vuelta (topológicamente equivalentes
+    // a la unión de sus lazos elementales bajo la regla de vueltas no nula).
+    if (!par_impar && alfa >= 1.0f && ns >= 1 && ns < 4096 && npts_tot >= 12000 && !m->tiras && m->subs.v[0].rect != 2) {
+        int nt = MAX(1, MIN(MIN(nucleos(), 64), ns));
+        int nbandas = (m->lienzo.h + ALTO_BIN_AGUJA - 1) / ALTO_BIN_AGUJA;
+        uint32_t *cuentas = xcalloc((size_t)nt * (size_t)nbandas, sizeof(uint32_t));
+        ExtPuentes ep = {.m = m, .ns = ns, .nt = nt, .h = m->lienzo.h, .nbandas = nbandas, .cuentas = cuentas};
+        paralelo((size_t)nt, &ep, tarea_ext_puentes);
+        int ok = 1, sg = 0;
+        uint32_t nf = 0;
+        size_t nag = 0;
+        for (int t = 0; t < nt; t++) {
+            ok &= ep.ok[t];
+            if (ep.signos[t]) {
+                if (sg && sg != ep.signos[t]) ok = 0;
+                sg = ep.signos[t];
+            }
+            nf += ep.nfinos[t];
+            nag += ep.outs[t].n;
+        }
+        if (ok && nag > 0) {
+            m->finos += nf;
+            rasterizar(m);
+            double t0 = reloj();
+            Aguja *av = xmalloc(sizeof(Aguja) * nag);
+            size_t off = 0;
+            for (int t = 0; t < nt; t++) {
+                if (ep.outs[t].n) memcpy(av + off, ep.outs[t].v, sizeof(Aguja) * ep.outs[t].n);
+                off += ep.outs[t].n;
+                free(ep.outs[t].v);
+            }
+            uint32_t *ini = xmalloc(sizeof(uint32_t) * (size_t)(nbandas + 1));
+            uint32_t tot = 0;
+            for (int b = 0; b < nbandas; b++) {
+                ini[b] = tot;
+                for (int t = 0; t < nt; t++) tot += cuentas[(size_t)t * (size_t)nbandas + (size_t)b];
+            }
+            ini[nbandas] = tot;
+            // Repartir índices por banda en paralelo sobre el vector plano `av`.
+            uint32_t *c2 = xcalloc((size_t)nt * (size_t)nbandas, sizeof(uint32_t));
+            int nti = (int)nag;
+            for (int t = 0; t < nt; t++) {
+                int a0 = (int)((int64_t)nti * t / nt), a1 = (int)((int64_t)nti * (t + 1) / nt);
+                for (int i = a0; i < a1; i++) {
+                    int b0 = av[i].f0 / ALTO_BIN_AGUJA, b1 = (av[i].f1 - 1) / ALTO_BIN_AGUJA;
+                    for (int b = b0; b <= b1; b++) c2[(size_t)t * (size_t)nbandas + (size_t)b]++;
+                }
+            }
+            uint32_t pos_b = 0;
+            for (int b = 0; b < nbandas; b++) {
+                ini[b] = pos_b;
+                for (int t = 0; t < nt; t++) {
+                    uint32_t c = c2[(size_t)t * (size_t)nbandas + (size_t)b];
+                    c2[(size_t)t * (size_t)nbandas + (size_t)b] = pos_b;
+                    pos_b += c;
+                }
+            }
+            ini[nbandas] = pos_b;
+            uint32_t *idx = xmalloc(sizeof(uint32_t) * (pos_b ? pos_b : 1));
+            BinAgujas ba = {av, nti, nt, nbandas, c2, idx};
+            paralelo((size_t)nt, &ba, tarea_bin_agujas);
+            free(c2);
+            free(cuentas);
+            RastAgujas ra = {.l = &m->lienzo, .v = av, .ini = ini, .idx = idx, .alfa = alfa};
+            memcpy(ra.rgb, e->rell, sizeof ra.rgb);
+            paralelo((size_t)nbandas, &ra, tarea_rast_agujas);
+            free(idx);
+            free(ini);
+            free(av);
+            m->t_pintar += reloj() - t0;
+            return;
+        }
+        for (int t = 0; t < nt; t++) free(ep.outs[t].v);
+        free(cuentas);
     }
     // Camino paralelo para caminos masivos de agujas (triángulos/cuadriláteros finísimos del mismo sentido),
     // conservando la acumulación exacta en doble precisión.
@@ -914,21 +1239,44 @@ static void rellenar(Motor *m, int par_impar) {
     // y todos los contornos no degenerados comparten el mismo sentido de giro (si hay sentidos opuestos pueden
     // formar agujeros bajo la regla de vueltas no nulas y deben rasterizarse juntos).
     int separables = !par_impar && (alfa >= 1 || ns == 1);
+    int todos_rect2 = separables && ns >= 4096 && !m->tiras && !m->con_exactos && !e->clip_rect_on && !m->en_forma;
     if (separables && ns > 1) {
         int signo = 0;
         for (int i = 0; i < ns && separables; i++) {
+            if (m->subs.v[i].rect == 2) {
+                double dx, dy;
+                if (m->con_exactos) {
+                    const double *ep = m->exactos.v + 2 * (size_t)m->subs.v[i].ini;
+                    dx = ep[2] - ep[0]; dy = ep[3] - ep[1];
+                } else {
+                    const float *fp = m->pts.v + 2 * (size_t)m->subs.v[i].ini;
+                    dx = (double)fp[2] - fp[0]; dy = (double)fp[3] - fp[1];
+                }
+                double area = dx * dy;
+                int sg = area > 0 ? 1 : area < 0 ? -1 : 0;
+                if (sg && signo && sg != signo) separables = 0;
+                if (sg) signo = sg;
+                continue;
+            }
+            todos_rect2 = 0;
             int n;
             const double *p = contorno(m, i, &n);
             if (n < 3) continue;
             double area = 0;
-            if (m->subs.v[i].rect == 2)
-                area = (p[4] - p[0]) * (p[5] - p[1]);
-            else
-                for (int k = 0, j = n - 1; k < n; j = k++) area += p[2 * j] * p[2 * k + 1] - p[2 * k] * p[2 * j + 1];
+            for (int k = 0, j = n - 1; k < n; j = k++) area += p[2 * j] * p[2 * k + 1] - p[2 * k] * p[2 * j + 1];
             int sg = area > 0 ? 1 : area < 0 ? -1 : 0;
             if (sg && signo && sg != signo) separables = 0;
             if (sg) signo = sg;
         }
+    }
+    if (separables && todos_rect2) {
+        rasterizar(m);
+        double t0 = reloj();
+        int nbandas = MAX(1, MIN(m->lienzo.h, 4 * nucleos()));
+        CajasPar cp = {&m->lienzo, m->subs.v, m->pts.v, ns, nbandas, 0.0, {e->rell[0], e->rell[1], e->rell[2]}, alfa};
+        paralelo((size_t)nbandas, &cp, tarea_cajas_par);
+        m->t_pintar += reloj() - t0;
+        return;
     }
     VEC(double) rp = {0};
     VEC(int) ri = {0};
@@ -1157,7 +1505,7 @@ static void trazar(Motor *m, int cerrar) {
     const Estado *e = &m->e;
     int ns = (int)m->subs.n;
     const Sub *s = m->subs.v;
-    double escala = mat_escala(e->ctm), ancho = e->ancho * escala;
+    double escala = e->escala, ancho = e->ancho * escala;
     float alfa = e->alfa_traz;
     if (!(ancho > 0)) ancho = 1;  // grosor cero: la línea más fina que se pueda dibujar, un píxel
     m->segmentos += (double)s[ns].ini;
@@ -1213,13 +1561,33 @@ static void trazar(Motor *m, int cerrar) {
     }
     if (ancho < FINO_TRAZO && !ng) {
         m->finos += ns;
+        if (ns >= 4096 && !m->tiras && !m->con_exactos && !e->clip_rect_on && !m->en_forma) {
+            int todos_rect2 = 1;
+            for (int i = 0; i < ns; i++)
+                if (s[i].rect != 2) { todos_rect2 = 0; break; }
+            if (todos_rect2) {
+                rasterizar(m);
+                double t0 = reloj();
+                int nbandas = MAX(1, MIN(m->lienzo.h, 4 * nucleos()));
+                CajasPar cp = {&m->lienzo, s, m->pts.v, ns, nbandas, r, {e->traz[0], e->traz[1], e->traz[2]}, alfa};
+                paralelo((size_t)nbandas, &cp, tarea_cajas_par);
+                m->t_pintar += reloj() - t0;
+                return;
+            }
+        }
         for (int i = 0; i < ns; i++) {
             if (m->prim.bytes > PRIM_MAX && !m->tiras) rasterizar(m);
-            int n, cerrado = cerrar || s[i].cerrado;
-            const double *p = contorno(m, i, &n);
             if (s[i].rect == 2) {
-                // Marco de un rectángulo: cuatro barras que no se pisan.
-                double x0 = fmin(p[0], p[4]), x1 = fmax(p[0], p[4]), y0 = fmin(p[1], p[5]), y1 = fmax(p[1], p[5]);
+                // Marco de un rectángulo: cuatro barras que no se pisan (lectura directa sin copiar).
+                double px0, py0, px1, py1;
+                if (m->con_exactos) {
+                    const double *ep = m->exactos.v + 2 * (size_t)s[i].ini;
+                    px0 = ep[0]; py0 = ep[1]; px1 = ep[2]; py1 = ep[3];
+                } else {
+                    const float *fp = m->pts.v + 2 * (size_t)s[i].ini;
+                    px0 = fp[0]; py0 = fp[1]; px1 = fp[2]; py1 = fp[3];
+                }
+                double x0 = fmin(px0, px1), x1 = fmax(px0, px1), y0 = fmin(py0, py1), y1 = fmax(py0, py1);
                 if (x1 - x0 <= 2 * r || y1 - y0 <= 2 * r) {
                     emitir_caja(m, x0 - r, y0 - r, x1 + r, y1 + r, e->traz, alfa);
                     continue;
@@ -1230,6 +1598,8 @@ static void trazar(Motor *m, int cerrar) {
                 emitir_caja(m, x1 - r, y0 + r, x1 + r, y1 - r, e->traz, alfa);
                 continue;
             }
+            int n, cerrado = cerrar || s[i].cerrado;
+            const double *p = contorno(m, i, &n);
             int segs = cerrado ? n : n - 1;
             for (int k = 0; k < segs; k++) {
                 const double *u = p + 2 * k, *v = p + 2 * ((k + 1) % n);
@@ -1282,38 +1652,73 @@ static void mostrar(Motor *m, const Codigo *c, double pos, double largo) {
         m->motivo = e->fuente < 0 ? "texto sin fuente" : "modo de texto distinto de relleno";
         return;
     }
-    const Fuente *f = puente_fuente(m->puente, m->rec[e->fuente].obj);
+    const Fuente *f = e->fuente_ptr;
     if (!f) {
-        m->motivo = "fuente no admitida";
-        return;
+        f = puente_fuente(m->puente, m->rec[e->fuente].obj);
+        if (!f) {
+            m->motivo = "fuente no admitida";
+            return;
+        }
+        e->fuente_ptr = f;
     }
     uint8_t buf[512];
-    Token t = {.clase = largo >= 1e9 ? TK_HEX : TK_CADENA, .txt = c->texto + (size_t)pos, .n = (uint32_t)(largo >= 1e9 ? largo - 1e9 : largo)};
+    int es_hex = largo >= 1e9;
+    Token t = {.clase = es_hex ? TK_HEX : TK_CADENA, .txt = c->texto + (size_t)pos, .n = (uint32_t)(es_hex ? largo - 1e9 : largo)};
     if (t.n > sizeof buf) {
         m->motivo = "cadena demasiado larga";
         return;
     }
-    size_t n = cadena_decodificar(&t, buf, sizeof buf);
+    const uint8_t *str;
+    size_t n;
+    if (!es_hex && !memchr(t.txt, '\\', t.n) && !memchr(t.txt, '\r', t.n)) {
+        str = t.txt;
+        n = t.n;
+    } else {
+        n = cadena_decodificar(&t, buf, sizeof buf);
+        str = buf;
+    }
     double th = e->tz / 100;
-    // Espacio de texto -> píxeles, y espacio del glifo (em) -> píxeles. Al avanzar solo cambia la traslación.
-    Mat tp = mat_mul(m->tm, e->ctm), base = mat_mul((Mat){e->cuerpo * th, 0, 0, e->cuerpo, 0, e->ts}, tp);
-    double cuerpo_px = e->cuerpo * mat_escala(tp);
-    int eje = alineada(base);
+    Mat tp = mat_mul(m->tm, e->ctm);
+    double tp_esc = (m->tm.b == 0 && m->tm.c == 0 && fabs(m->tm.a) == fabs(m->tm.d))
+                        ? e->escala * fabs(m->tm.a)
+                        : mat_escala(tp);
+    double cuerpo_px = e->cuerpo * tp_esc;
+    int eje = alineada(tp);
     m->segmentos += (double)n * 8;
     // Por debajo de medio píxel ni siquiera se separan los glifos: una sola caja con la tinta de toda la cadena.
     int junta = cuerpo_px < 0.5 && eje;
-    double jx0 = 0, jx1 = 0, jy0 = INFINITY, jy1 = -INFINITY, jtinta = 0, avance = 0;
+    if (junta) {
+        double jx0 = 0, jx1 = 0, jy0 = INFINITY, jy1 = -INFINITY, jtinta = 0, avance = 0;
+        double esc_x = e->cuerpo * th;
+        for (size_t i = 0; i < n; i++) {
+            int ch = str[i];
+            if (!m->contar && !invisible && f->tinta[ch] > 0) {
+                const float *cj = f->caja[ch];
+                if (jtinta == 0) jx0 = avance + cj[0] * esc_x;
+                jx1 = avance + cj[2] * esc_x;
+                if (cj[1] < jy0) jy0 = cj[1];
+                if (cj[3] > jy1) jy1 = cj[3];
+                jtinta += f->tinta[ch];
+            }
+            avance += (f->avance[ch] * e->cuerpo + e->tc + (ch == 32 ? e->tw : 0)) * th;
+        }
+        m->tm.e += avance * m->tm.a;
+        m->tm.f += avance * m->tm.b;
+        if (jtinta > 0 && jx1 > jx0 && jy1 > jy0) {
+            double area = (jx1 - jx0) * (jy1 - jy0) * e->cuerpo;
+            double x0, y0, x1, y1;
+            mat_pt(tp, jx0, jy0 * e->cuerpo + e->ts, &x0, &y0);
+            mat_pt(tp, jx1, jy1 * e->cuerpo + e->ts, &x1, &y1);
+            emitir_caja(m, x0, y0, x1, y1, e->rell, (float)fmin(1, jtinta * e->cuerpo * e->cuerpo * th / area) * e->alfa_rell);
+        }
+        return;
+    }
+    Mat base = mat_mul((Mat){e->cuerpo * th, 0, 0, e->cuerpo, 0, e->ts}, tp);
     for (size_t i = 0; i < n; i++) {
-        int ch = buf[i];
+        int ch = str[i];
         if (!m->contar && !invisible && f->tinta[ch] > 0) {
             const float *cj = f->caja[ch];
-            if (junta) {
-                if (jtinta == 0) jx0 = avance + cj[0] * e->cuerpo * th;
-                jx1 = avance + cj[2] * e->cuerpo * th;
-                jy0 = fmin(jy0, cj[1]);
-                jy1 = fmax(jy1, cj[3]);
-                jtinta += f->tinta[ch];
-            } else if (cuerpo_px >= 1) {
+            if (cuerpo_px >= 1) {
                 // Contornos reales del glifo.
                 int c0 = f->cont[ch], c1 = f->cont[ch + 1], v0 = f->ini[c0], v1 = f->ini[c1], nc = c1 - c0;
                 double local[2 * 256], *p = v1 - v0 <= 256 ? local : xmalloc(sizeof(double) * 2 * (size_t)(v1 - v0));
@@ -1341,19 +1746,10 @@ static void mostrar(Motor *m, const Codigo *c, double pos, double largo) {
             }
         }
         double tx = (f->avance[ch] * e->cuerpo + e->tc + (ch == 32 ? e->tw : 0)) * th;
-        avance += tx;
         m->tm.e += tx * m->tm.a;
         m->tm.f += tx * m->tm.b;
         base.e += tx * tp.a;
         base.f += tx * tp.b;
-    }
-    if (junta && jtinta > 0 && jx1 > jx0 && jy1 > jy0) {
-        // En espacio de texto: de jx0 a jx1 a lo largo de la línea, de jy0 a jy1 (em) en altura.
-        Mat linea = mat_mul((Mat){1, 0, 0, e->cuerpo, 0, e->ts}, tp);
-        double x0, y0, x1, y1, area = (jx1 - jx0) / (e->cuerpo * th) * (jy1 - jy0);
-        mat_pt(linea, jx0, jy0, &x0, &y0);
-        mat_pt(linea, jx1, jy1, &x1, &y1);
-        emitir_caja(m, x0, y0, x1, y1, e->rell, (float)fmin(1, jtinta / area) * e->alfa_rell);
     }
 }
 
@@ -1363,18 +1759,573 @@ static void estado_inicial(Motor *m) {
     Estado *e = &m->e;
     memset(e, 0, sizeof *e);
     e->ctm = m->geo->ctm;
+    e->escala = mat_escala(e->ctm);
     e->alfa_rell = e->alfa_traz = 1;
     e->patron = -1;
     e->ancho = 1;
     e->inglete = 10;
+    e->clip_rect[0] = 0;
+    e->clip_rect[1] = 0;
+    e->clip_rect[2] = m->lienzo.w;
+    e->clip_rect[3] = m->lienzo.h;
     e->fuente = -1;
+    e->fuente_ptr = NULL;
     e->tz = 100;
     m->npila = 0;
     m->pts.n = m->subs.n = m->exactos.n = 0;
+    m->ncurvas = 0;
     m->con_exactos = 1;
     m->abierto = 0;
     m->en_texto = 0;
     m->tm = m->tlm = MAT_ID;
+}
+
+// --------------------------------------------------------------------------------- recortes no rectangulares (4x4) y discos de longitud cero
+
+static inline void rec_congelar_px(Motor *m, size_t idx, uint16_t muerto) {
+    if (!m->rec_msk.pend || !muerto) return;
+    int cnt = __builtin_popcount((unsigned)muerto);
+    float *a = m->rec_msk.acc + idx * 3;
+    a[0] += m->rec_msk.pend_rgb[0] * (float)cnt;
+    a[1] += m->rec_msk.pend_rgb[1] * (float)cnt;
+    a[2] += m->rec_msk.pend_rgb[2] * (float)cnt;
+    m->rec_msk.cov[idx] = (uint8_t)(m->rec_msk.cov[idx] + cnt);
+}
+
+static void rec_vaciar(Motor *m) {
+    if (!m->rec_msk.activo) return;
+    int w = m->lienzo.w, h = m->lienzo.h;
+    if (m->rec_msk.pend && !m->rec_msk.vacio) {
+        for (int y = m->rec_msk.by0; y < m->rec_msk.by1; y++) {
+            size_t row = (size_t)y * (size_t)w;
+            for (int x = m->rec_msk.bx0; x < m->rec_msk.bx1; x++) {
+                uint16_t mk = m->rec_msk.mask[row + (size_t)x];
+                if (mk) rec_congelar_px(m, row + (size_t)x, mk);
+            }
+        }
+    }
+    double t0 = reloj();
+    size_t npx = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < npx; i++) {
+        uint8_t c = m->rec_msk.cov[i];
+        if (!c) continue;
+        float inv = 1.0f / 16.0f, resto = 1.0f - (float)c * inv;
+        float *p = m->lienzo.px + i * 3;
+        const float *a = m->rec_msk.acc + i * 3;
+        p[0] = p[0] * resto + a[0] * inv;
+        p[1] = p[1] * resto + a[1] * inv;
+        p[2] = p[2] * resto + a[2] * inv;
+    }
+    m->t_pintar += reloj() - t0;
+    free(m->rec_msk.mask);
+    free(m->rec_msk.acc);
+    free(m->rec_msk.cov);
+    free(m->rec_msk.rx0);
+    free(m->rec_msk.rx1);
+    memset(&m->rec_msk, 0, sizeof m->rec_msk);
+}
+
+// Comprueba si un camino diferido de k curvas Bézier cúbicas cerradas (k >= 4) es un círculo en píxeles.
+static int es_circulo_pend(const Motor *m, double *cx_out, double *cy_out, double *r_out) {
+    int k = m->ncurvas;
+    if (k < 4 || k > 16 || m->subs.n != 1 || m->pts.n != 2) return 0;
+    double px[17], py[17];
+    mat_pt(m->e.ctm, m->ix, m->iy, px, py);
+    double x0 = px[0], x1 = px[0], y0 = py[0], y1 = py[0];
+    for (int i = 0; i < k; i++) {
+        mat_pt(m->e.ctm, m->curvas_pend[i][4], m->curvas_pend[i][5], px + i + 1, py + i + 1);
+        if (px[i + 1] < x0) x0 = px[i + 1];
+        if (px[i + 1] > x1) x1 = px[i + 1];
+        if (py[i + 1] < y0) y0 = py[i + 1];
+        if (py[i + 1] > y1) y1 = py[i + 1];
+    }
+    if (fabs(px[k] - px[0]) > 0.05 || fabs(py[k] - py[0]) > 0.05) return 0;
+    double cx = (x0 + x1) * 0.5, cy = (y0 + y1) * 0.5;
+    double rx = (x1 - x0) * 0.5, ry = (y1 - y0) * 0.5;
+    if (!(rx > 1.0 && ry > 1.0) || fabs(rx - ry) > 0.15) return 0;
+    double r = (rx + ry) * 0.5;
+    double rmin = r - fmax(0.08, r * 2e-3), rmax = r + fmax(0.08, r * 2e-3);
+    double rmin2 = rmin * rmin, rmax2 = rmax * rmax;
+    // Verificar los k extremos y el punto medio (t = 0,5) de cada curva cúbica sobre el círculo.
+    for (int i = 0; i < k; i++) {
+        double dx = px[i] - cx, dy = py[i] - cy, d2 = dx * dx + dy * dy;
+        if (d2 < rmin2 || d2 > rmax2) return 0;
+        double c1x, c1y, c2x, c2y;
+        mat_pt(m->e.ctm, m->curvas_pend[i][0], m->curvas_pend[i][1], &c1x, &c1y);
+        mat_pt(m->e.ctm, m->curvas_pend[i][2], m->curvas_pend[i][3], &c2x, &c2y);
+        double mx = 0.125 * (px[i] + 3 * c1x + 3 * c2x + px[i + 1]) - cx;
+        double my = 0.125 * (py[i] + 3 * c1y + 3 * c2y + py[i + 1]) - cy;
+        double md2 = mx * mx + my * my;
+        if (md2 < rmin2 || md2 > rmax2) return 0;
+    }
+    *cx_out = cx; *cy_out = cy; *r_out = r;
+    return 1;
+}
+
+static void vaciar_curvas_pend(Motor *m);
+
+static int es_circulo_contorno(const double *p, int n, double *cx_out, double *cy_out, double *r_out) {
+    if (n < 16) return 0;
+    double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+    for (int i = 0; i < n; i++) {
+        double x = p[2 * i], y = p[2 * i + 1];
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+    }
+    double rx = (x1 - x0) * 0.5, ry = (y1 - y0) * 0.5;
+    if (!(rx > 1.0 && ry > 1.0) || fabs(rx - ry) > 0.15) return 0;
+    double cx = (x0 + x1) * 0.5, cy = (y0 + y1) * 0.5, r = (rx + ry) * 0.5;
+    double tol = fmax(0.08, r * 2e-3);
+    for (int i = 0; i < n; i++) {
+        double d = hypot(p[2 * i] - cx, p[2 * i + 1] - cy);
+        if (fabs(d - r) > tol) return 0;
+    }
+    *cx_out = cx; *cy_out = cy; *r_out = r;
+    return 1;
+}
+
+static int cmp_double(const void *a, const void *b) {
+    double da = *(const double *)a, db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+static int cubre_lienzo(const Motor *m);
+
+static void rec_aplicar(Motor *m, int par_impar) {
+    int ns = (int)m->subs.n;
+    if (!ns) return;
+
+    // Detección instantánea de círculo en curvas diferidas (sin aplanar 200 vértices).
+    double cx = 0, cy = 0, R = 0;
+    int es_cir = m->ncurvas && !par_impar && es_circulo_pend(m, &cx, &cy, &R);
+    if (!es_cir) {
+        if (m->ncurvas) vaciar_curvas_pend(m);
+        Sub fin = {(int)(m->pts.n / 2), 0, 0};
+        vec_push(m->subs, fin);
+        m->subs.n--;
+        if (cubre_lienzo(m)) return;
+
+        // Caso 1: recorte rectangular alineado con los ejes (sin máscara no rectangular activa).
+        if (!m->rec_msk.activo && ns == 1 && m->con_exactos) {
+            const double *p = m->exactos.v;
+            int diag = m->subs.v[0].rect == 2 ? 2 : 4;
+            if (diag == 2 || giro_rectangulo(p, (int)(m->exactos.n / 2))) {
+                const double *q = p + diag;
+                double rx0 = fmin(p[0], q[0]), ry0 = fmin(p[1], q[1]);
+                double rx1 = fmax(p[0], q[0]), ry1 = fmax(p[1], q[1]);
+                m->e.clip_rect[0] = fmax(m->e.clip_rect[0], rx0);
+                m->e.clip_rect[1] = fmax(m->e.clip_rect[1], ry0);
+                m->e.clip_rect[2] = fmin(m->e.clip_rect[2], rx1);
+                m->e.clip_rect[3] = fmin(m->e.clip_rect[3], ry1);
+                m->e.clip_rect_on = 1;
+                return;
+            }
+        }
+    }
+
+    m->recortes++;
+    if (m->contar) { m->texturas++; return; }
+    if (m->tiras) { m->motivo = "recorte en tiras"; return; }
+
+    int w = m->lienzo.w, h = m->lienzo.h;
+    if (!m->rec_msk.activo) {
+        rasterizar(m);
+        size_t npx = (size_t)w * (size_t)h;
+        m->rec_msk.mask = xcalloc(npx, sizeof(uint16_t));
+        m->rec_msk.acc = xcalloc(npx * 3, sizeof(float));
+        m->rec_msk.cov = xcalloc(npx, sizeof(uint8_t));
+        m->rec_msk.rx0 = xmalloc(sizeof(int) * (size_t)h);
+        m->rec_msk.rx1 = xmalloc(sizeof(int) * (size_t)h);
+        int x0 = MAX(0, (int)floor(m->e.clip_rect[0])), y0 = MAX(0, (int)floor(m->e.clip_rect[1]));
+        int x1 = MIN(w, (int)ceil(m->e.clip_rect[2])), y1 = MIN(h, (int)ceil(m->e.clip_rect[3]));
+        for (int y = 0; y < h; y++) { m->rec_msk.rx0[y] = x1; m->rec_msk.rx1[y] = x0; }
+        for (int y = y0; y < y1; y++) {
+            m->rec_msk.rx0[y] = x0; m->rec_msk.rx1[y] = x1;
+            for (int x = x0; x < x1; x++) m->rec_msk.mask[(size_t)y * (size_t)w + (size_t)x] = 0xFFFFu;
+        }
+        m->rec_msk.bx0 = x0; m->rec_msk.by0 = y0; m->rec_msk.bx1 = x1; m->rec_msk.by1 = y1;
+        m->rec_msk.npila_ini = m->npila;
+        m->rec_msk.activo = 1;
+        m->rec_msk.vacio = x0 >= x1 || y0 >= y1;
+    }
+    if (m->rec_msk.vacio) return;
+
+    int bx0 = m->rec_msk.bx0, by0 = m->rec_msk.by0, bx1 = m->rec_msk.bx1, by1 = m->rec_msk.by1;
+    if (!es_cir) {
+        int n0 = 0;
+        const double *p0 = ns == 1 && !par_impar ? contorno(m, 0, &n0) : NULL;
+        es_cir = p0 && es_circulo_contorno(p0, n0, &cx, &cy, &R);
+    }
+    if (es_cir) {
+        double r_in = R - 0.5;
+        if (r_in > 0) {
+            double r2_in = r_in * r_in;
+            double mdx = fmax(fabs(bx0 - cx), fabs(bx1 - cx)), mdy = fmax(fabs(by0 - cy), fabs(by1 - cy));
+            if (mdx * mdx + mdy * mdy <= r2_in) return;
+        }
+        double R2 = R * R;
+        int cy0 = MAX(by0, (int)floor(cy - R - 1.0)), cy1 = MIN(by1, (int)ceil(cy + R + 1.0));
+        int *rx0 = m->rec_msk.rx0, *rx1 = m->rec_msk.rx1;
+        for (int y = by0; y < cy0; y++) {
+            int l = rx0[y], r = rx1[y];
+            if (l >= r) continue;
+            size_t row = (size_t)y * (size_t)w;
+            for (int x = l; x < r; x++) {
+                uint16_t old = m->rec_msk.mask[row + (size_t)x];
+                if (old) { rec_congelar_px(m, row + (size_t)x, old); m->rec_msk.mask[row + (size_t)x] = 0; }
+            }
+            rx0[y] = w; rx1[y] = 0;
+        }
+        for (int y = MAX(cy1, by0); y < by1; y++) {
+            int l = rx0[y], r = rx1[y];
+            if (l >= r) continue;
+            size_t row = (size_t)y * (size_t)w;
+            for (int x = l; x < r; x++) {
+                uint16_t old = m->rec_msk.mask[row + (size_t)x];
+                if (old) { rec_congelar_px(m, row + (size_t)x, old); m->rec_msk.mask[row + (size_t)x] = 0; }
+            }
+            rx0[y] = w; rx1[y] = 0;
+        }
+        int nx0 = bx1, nx1 = bx0, ny0 = cy1, ny1 = cy0;
+        for (int y = cy0; y < cy1; y++) {
+            int fl0 = rx0[y], fr0 = rx1[y];
+            if (fl0 >= fr0) continue;
+            // Comprobación O(1) sin sqrt: si las esquinas del tramo vivo [fl0, fr0) x [y, y+1] caben en el círculo, saltar fila.
+            double mdx_r = fmax(fabs((double)fl0 - cx), fabs((double)fr0 - cx));
+            double mdy_r = fmax(fabs((double)y - cy), fabs((double)(y + 1) - cy));
+            if (mdx_r * mdx_r + mdy_r * mdy_r <= R2) {
+                if (fl0 < nx0) nx0 = fl0;
+                if (fr0 > nx1) nx1 = fr0;
+                if (y < ny0) ny0 = y;
+                if (y + 1 > ny1) ny1 = y + 1;
+                continue;
+            }
+            double xa[4], xb[4];
+            double min_xa = INFINITY, max_xa = -INFINITY, min_xb = INFINITY, max_xb = -INFINITY;
+            int algun_sub = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                double dy = y + (sy + 0.5) * 0.25 - cy;
+                double rem = R2 - dy * dy;
+                if (rem > 0) {
+                    double dx = sqrt(rem);
+                    xa[sy] = cx - dx; xb[sy] = cx + dx;
+                    if (xa[sy] < min_xa) min_xa = xa[sy];
+                    if (xa[sy] > max_xa) max_xa = xa[sy];
+                    if (xb[sy] < min_xb) min_xb = xb[sy];
+                    if (xb[sy] > max_xb) max_xb = xb[sy];
+                    algun_sub++;
+                } else {
+                    xa[sy] = 1e30; xb[sy] = -1e30;
+                }
+            }
+            size_t row = (size_t)y * (size_t)w;
+            if (!algun_sub) {
+                for (int x = fl0; x < fr0; x++) {
+                    uint16_t old = m->rec_msk.mask[row + (size_t)x];
+                    if (old) { rec_congelar_px(m, row + (size_t)x, old); m->rec_msk.mask[row + (size_t)x] = 0; }
+                }
+                rx0[y] = w; rx1[y] = 0;
+                continue;
+            }
+            // Atajo O(1) por fila: si el tramo vivo [fl0, fr0) cae entero dentro del círculo, no tocar memoria.
+            if (algun_sub == 4 && fl0 >= (int)ceil(max_xa) && fr0 <= (int)floor(min_xb)) {
+                if (fl0 < nx0) nx0 = fl0;
+                if (fr0 > nx1) nx1 = fr0;
+                if (y < ny0) ny0 = y;
+                if (y + 1 > ny1) ny1 = y + 1;
+                continue;
+            }
+            int out_l = MIN(fr0, MAX(fl0, (int)floor(min_xa)));
+            int out_r = MAX(fl0, MIN(fr0, (int)ceil(max_xb)));
+            int in_l = algun_sub == 4 ? MIN(out_r, MAX(out_l, (int)ceil(max_xa))) : out_r;
+            int in_r = algun_sub == 4 ? MAX(in_l, MIN(out_r, (int)floor(min_xb))) : in_l;
+            for (int x = fl0; x < out_l; x++) {
+                uint16_t old = m->rec_msk.mask[row + (size_t)x];
+                if (old) { rec_congelar_px(m, row + (size_t)x, old); m->rec_msk.mask[row + (size_t)x] = 0; }
+            }
+            for (int x = out_r; x < fr0; x++) {
+                uint16_t old = m->rec_msk.mask[row + (size_t)x];
+                if (old) { rec_congelar_px(m, row + (size_t)x, old); m->rec_msk.mask[row + (size_t)x] = 0; }
+            }
+            int nfl = out_r, nfr = out_l;
+            int tramos[2][2] = {{out_l, in_l}, {in_r, out_r}};
+            for (int tr = 0; tr < 2; tr++) {
+                for (int x = tramos[tr][0]; x < tramos[tr][1]; x++) {
+                    uint16_t old = m->rec_msk.mask[row + (size_t)x];
+                    if (!old) continue;
+                    uint16_t sub = 0;
+                    for (int sy = 0; sy < 4; sy++) {
+                        if (xa[sy] > xb[sy]) continue;
+                        double px0 = x + 0.125;
+                        for (int sx = 0; sx < 4; sx++) {
+                            double px = px0 + sx * 0.25;
+                            if (px >= xa[sy] && px <= xb[sy]) sub |= (uint16_t)(1u << (sy * 4 + sx));
+                        }
+                    }
+                    uint16_t nw = old & sub;
+                    if (nw != old) {
+                        rec_congelar_px(m, row + (size_t)x, (uint16_t)(old & ~nw));
+                        m->rec_msk.mask[row + (size_t)x] = nw;
+                    }
+                    if (nw) { if (x < nfl) nfl = x; if (x + 1 > nfr) nfr = x + 1; }
+                }
+            }
+            if (in_l < in_r) {
+                if (in_l < nfl) {
+                    int f = in_l;
+                    while (f < in_r && !m->rec_msk.mask[row + (size_t)f]) f++;
+                    if (f < in_r && f < nfl) nfl = f;
+                }
+                if (in_r > nfr) {
+                    int f = in_r - 1;
+                    while (f >= in_l && !m->rec_msk.mask[row + (size_t)f]) f--;
+                    if (f >= in_l && f + 1 > nfr) nfr = f + 1;
+                }
+            }
+            rx0[y] = nfl; rx1[y] = nfr;
+            if (nfl < nfr) {
+                if (nfl < nx0) nx0 = nfl;
+                if (nfr > nx1) nx1 = nfr;
+                if (y < ny0) ny0 = y;
+                if (y + 1 > ny1) ny1 = y + 1;
+            }
+        }
+        if (nx0 >= nx1 || ny0 >= ny1) m->rec_msk.vacio = 1;
+        else { m->rec_msk.bx0 = nx0; m->rec_msk.by0 = ny0; m->rec_msk.bx1 = nx1; m->rec_msk.by1 = ny1; }
+        return;
+    }
+
+    // Caso general: intersección 4x4 por líneas de barrido para cualquier polígono/agujero/W*.
+    typedef struct { double x0, y0, x1, y1; int dir; } AristaC;
+    VEC(AristaC) ar = {0};
+    for (int i = 0; i < ns; i++) {
+        int n;
+        const double *p = contorno(m, i, &n);
+        if (n < 3) continue;
+        for (int k = 0, j = n - 1; k < n; j = k++) {
+            double x0 = p[2 * j], y0 = p[2 * j + 1], x1 = p[2 * k], y1 = p[2 * k + 1];
+            if (y0 == y1) continue;
+            AristaC a = y0 < y1 ? (AristaC){x0, y0, x1, y1, 1} : (AristaC){x1, y1, x0, y0, -1};
+            vec_push(ar, a);
+        }
+    }
+    int nx0 = bx1, nx1 = bx0, ny0 = by1, ny1 = by0;
+    VEC(double) cruces = {0};
+    VEC(int) dirs = {0};
+    for (int y = by0; y < by1; y++) {
+        size_t row = (size_t)y * (size_t)w;
+        uint16_t sub_fila[4096];
+        int rw = bx1 - bx0;
+        uint16_t *sf = rw <= 4096 ? sub_fila : xmalloc(sizeof(uint16_t) * (size_t)rw);
+        memset(sf, 0, sizeof(uint16_t) * (size_t)rw);
+        for (int sy = 0; sy < 4; sy++) {
+            double ys = y + (sy + 0.5) * 0.25;
+            cruces.n = dirs.n = 0;
+            for (size_t e = 0; e < ar.n; e++) {
+                if (ar.v[e].y0 <= ys && ys < ar.v[e].y1) {
+                    double xc = ar.v[e].x0 + (ys - ar.v[e].y0) * (ar.v[e].x1 - ar.v[e].x0) / (ar.v[e].y1 - ar.v[e].y0);
+                    vec_push(cruces, xc);
+                    vec_push(dirs, ar.v[e].dir);
+                }
+            }
+            if (cruces.n < 2) continue;
+            // Ordenar cruces (con dirección para regla no nula).
+            for (size_t a = 1; a < cruces.n; a++) {
+                double xv = cruces.v[a]; int dv = dirs.v[a];
+                size_t b = a;
+                while (b > 0 && cruces.v[b - 1] > xv) { cruces.v[b] = cruces.v[b - 1]; dirs.v[b] = dirs.v[b - 1]; b--; }
+                cruces.v[b] = xv; dirs.v[b] = dv;
+            }
+            int vuelta = 0;
+            for (size_t a = 0; a + 1 < cruces.n; a++) {
+                vuelta += dirs.v[a];
+                int dentro = par_impar ? (a & 1) == 0 : vuelta != 0;
+                if (!dentro) continue;
+                double xa = cruces.v[a], xb = cruces.v[a + 1];
+                int ix0 = MAX(bx0, (int)floor(xa)), ix1 = MIN(bx1, (int)ceil(xb));
+                for (int x = ix0; x < ix1; x++) {
+                    for (int sx = 0; sx < 4; sx++) {
+                        double xs = x + (sx + 0.5) * 0.25;
+                        if (xs >= xa && xs <= xb) sf[x - bx0] |= (uint16_t)(1u << (sy * 4 + sx));
+                    }
+                }
+            }
+        }
+        int fila_viva = 0;
+        for (int x = bx0; x < bx1; x++) {
+            uint16_t old = m->rec_msk.mask[row + (size_t)x];
+            if (!old) continue;
+            uint16_t nw = old & sf[x - bx0];
+            if (nw != old) {
+                rec_congelar_px(m, row + (size_t)x, (uint16_t)(old & ~nw));
+                m->rec_msk.mask[row + (size_t)x] = nw;
+            }
+            if (nw) { fila_viva = 1; if (x < nx0) nx0 = x; if (x + 1 > nx1) nx1 = x + 1; }
+        }
+        if (fila_viva) { if (y < ny0) ny0 = y; if (y + 1 > ny1) ny1 = y + 1; }
+        if (sf != sub_fila) free(sf);
+    }
+    free(ar.v); free(cruces.v); free(dirs.v);
+    (void)cmp_double;
+    if (nx0 >= nx1 || ny0 >= ny1) m->rec_msk.vacio = 1;
+    else { m->rec_msk.bx0 = nx0; m->rec_msk.by0 = ny0; m->rec_msk.bx1 = nx1; m->rec_msk.by1 = ny1; }
+}
+
+// --- discos de longitud cero con remate redondo (estampado 4x4 paralelo en máscara por franjas)
+
+typedef struct {
+    const Punto *v;
+    size_t n;
+    uint16_t *mask;
+    int w, h, nbandas;
+    float r;
+    double cr[4];
+} EstamparPuntos;
+
+static void tarea_estampar_puntos(void *datos, size_t b) {
+    EstamparPuntos *ep = datos;
+    int f0 = (int)((int64_t)ep->h * (int64_t)b / ep->nbandas);
+    int f1 = (int)((int64_t)ep->h * (int64_t)(b + 1) / ep->nbandas);
+    int cy0 = MAX(f0, (int)floor(ep->cr[1])), cy1 = MIN(f1, (int)ceil(ep->cr[3]));
+    if (cy0 >= cy1) return;
+    int cx0 = MAX(0, (int)floor(ep->cr[0])), cx1 = MIN(ep->w, (int)ceil(ep->cr[2]));
+    if (cx0 >= cx1) return;
+    float r = ep->r, r2 = r * r;
+    float fy0 = (float)cy0 - r - 1.0f, fy1 = (float)cy1 + r + 1.0f;
+    float cr0 = (float)ep->cr[0], cr1 = (float)ep->cr[1], cr2 = (float)ep->cr[2], cr3 = (float)ep->cr[3];
+    uint16_t *mask = ep->mask;
+    int w = ep->w;
+    const Punto *v = ep->v;
+    size_t n = ep->n;
+    for (size_t i = 0; i < n; i++) {
+        float py = v[i].y;
+        if (py < fy0 || py > fy1) continue;
+        float px = v[i].x;
+        int y0 = MAX(cy0, (int)floorf(py - r));
+        int y1 = MIN(cy1 - 1, (int)floorf(py + r));
+        int x0 = MAX(cx0, (int)floorf(px - r));
+        int x1 = MIN(cx1 - 1, (int)floorf(px + r));
+        for (int y = y0; y <= y1; y++) {
+            float dy[4];
+            for (int sy = 0; sy < 4; sy++) {
+                float ys = (float)y + (sy + 0.5f) * 0.25f;
+                dy[sy] = (ys >= cr1 && ys <= cr3) ? (ys - py) * (ys - py) : 1e30f;
+            }
+            uint16_t *fila = mask + (size_t)y * (size_t)w;
+            for (int x = x0; x <= x1; x++) {
+                if (fila[x] == 0xFFFFu) continue;
+                uint16_t bits = 0;
+                for (int sy = 0; sy < 4; sy++) {
+                    float rem = r2 - dy[sy];
+                    if (rem < 0.0f) continue;
+                    for (int sx = 0; sx < 4; sx++) {
+                        float xs = (float)x + (sx + 0.5f) * 0.25f;
+                        if (xs < cr0 || xs > cr2) continue;
+                        float dx = xs - px;
+                        if (dx * dx <= rem) bits |= (uint16_t)(1u << (sy * 4 + sx));
+                    }
+                }
+                fila[x] |= bits;
+            }
+        }
+    }
+}
+
+static void puntos_estampar_lote(Motor *m) {
+    if (!m->puntos.v.n) return;
+    double t0 = reloj();
+    if (!m->puntos.mask) m->puntos.mask = xcalloc((size_t)m->lienzo.w * (size_t)m->lienzo.h, sizeof(uint16_t));
+    int nbandas = MAX(1, MIN(m->lienzo.h, 4 * nucleos()));
+    EstamparPuntos ep = {m->puntos.v.v, m->puntos.v.n, m->puntos.mask, m->lienzo.w, m->lienzo.h, nbandas, m->puntos.r,
+                         {m->puntos.cr[0], m->puntos.cr[1], m->puntos.cr[2], m->puntos.cr[3]}};
+    paralelo((size_t)nbandas, &ep, tarea_estampar_puntos);
+    m->puntos.v.n = 0;
+    m->t_pintar += reloj() - t0;
+}
+
+typedef struct {
+    Lienzo *l;
+    uint16_t *mask;
+    float rgb[3];
+    int bx0, by0, bx1, by1, nbandas;
+} RevelarPuntos;
+
+static void tarea_revelar_puntos(void *datos, size_t b) {
+    RevelarPuntos *rp = datos;
+    int h = rp->by1 - rp->by0;
+    int y0 = rp->by0 + (int)((int64_t)h * (int64_t)b / rp->nbandas);
+    int y1 = rp->by0 + (int)((int64_t)h * (int64_t)(b + 1) / rp->nbandas);
+    int w = rp->l->w;
+    const float *rgb = rp->rgb;
+    for (int y = y0; y < y1; y++) {
+        uint16_t *mk = rp->mask + (size_t)y * (size_t)w;
+        float *p = rp->l->px + ((size_t)(y - rp->l->base) * (size_t)w + (size_t)rp->bx0) * 3;
+        for (int x = rp->bx0; x < rp->bx1; x++, p += 3) {
+            uint16_t v = mk[x];
+            if (!v) continue;
+            mk[x] = 0;
+            if (v == 0xFFFFu) {
+                p[0] = rgb[0]; p[1] = rgb[1]; p[2] = rgb[2];
+            } else {
+                float a = (float)__builtin_popcount((unsigned)v) * (1.0f / 16.0f);
+                p[0] += a * (rgb[0] - p[0]);
+                p[1] += a * (rgb[1] - p[1]);
+                p[2] += a * (rgb[2] - p[2]);
+            }
+        }
+    }
+}
+
+static void puntos_revelar(Motor *m) {
+    if (!m->puntos.activo) return;
+    puntos_estampar_lote(m);
+    if (m->puntos.mask && m->puntos.bx0 < m->puntos.bx1 && m->puntos.by0 < m->puntos.by1) {
+        rasterizar(m);
+        double t0 = reloj();
+        int nbandas = MAX(1, MIN(m->puntos.by1 - m->puntos.by0, 2 * nucleos()));
+        RevelarPuntos rp = {&m->lienzo, m->puntos.mask, {m->puntos.rgb[0], m->puntos.rgb[1], m->puntos.rgb[2]},
+                            m->puntos.bx0, m->puntos.by0, m->puntos.bx1, m->puntos.by1, nbandas};
+        paralelo((size_t)nbandas, &rp, tarea_revelar_puntos);
+        m->t_pintar += reloj() - t0;
+    }
+    m->puntos.activo = 0;
+}
+
+static void punto_cero(Motor *m, double x, double y) {
+    const Estado *e = &m->e;
+    if (e->remate != 1) return;  // ISO 32000 §8.4.3.3: un trazo de longitud cero solo pinta con remate redondo (1 J).
+    m->segmentos += 2;
+    if (m->contar) { m->finos++; return; }
+    if (e->nguiones || e->alfa_traz < 1.0f || m->rec_msk.activo || m->tiras) {
+        m->motivo = "punto de longitud cero complejo";
+        return;
+    }
+    double dx, dy;
+    mat_pt(e->ctm, x, y, &dx, &dy);
+    float r = (float)(0.5 * e->ancho * mat_escala(e->ctm));
+    if (!(r > 0)) r = 0.5f;
+    if (dx + r <= e->clip_rect[0] || dx - r >= e->clip_rect[2] ||
+        dy + r <= e->clip_rect[1] || dy - r >= e->clip_rect[3])
+        return;
+    if (m->puntos.activo &&
+        (memcmp(m->puntos.rgb, e->traz, sizeof m->puntos.rgb) || fabsf(m->puntos.r - r) > 1e-4f ||
+         memcmp(m->puntos.cr, e->clip_rect, sizeof m->puntos.cr)))
+        puntos_revelar(m);
+    if (!m->puntos.activo) {
+        m->puntos.activo = 1;
+        memcpy(m->puntos.rgb, e->traz, sizeof m->puntos.rgb);
+        m->puntos.r = r;
+        memcpy(m->puntos.cr, e->clip_rect, sizeof m->puntos.cr);
+        m->puntos.bx0 = MAX(0, (int)floor(e->clip_rect[0]));
+        m->puntos.by0 = MAX(0, (int)floor(e->clip_rect[1]));
+        m->puntos.bx1 = MIN(m->lienzo.w, (int)ceil(e->clip_rect[2]));
+        m->puntos.by1 = MIN(m->lienzo.h, (int)ceil(e->clip_rect[3]));
+    }
+    Punto pt = {(float)dx, (float)dy};
+    vec_push(m->puntos.v, pt);
+    if (m->puntos.v.n >= (1u << 20)) puntos_estampar_lote(m);
 }
 
 static int estado_ext(Motor *m, Obj *g) {
@@ -1431,8 +2382,28 @@ static inline void punto_dev(Motor *m, double x, double y) {
     }
 }
 static void curva(Motor *m, double x1, double y1, double x2, double y2, double x3, double y3) {
+    // Curva completamente degenerada (todos los puntos en el actual): no añadir vértice duplicado.
+    if (x1 == m->px && y1 == m->py && x2 == m->px && y2 == m->py && x3 == m->px && y3 == m->py) return;
+    // Si los controles caen sobre el segmento [p0, p3], es un tramo recto: evitar subdividir (sin hypot).
+    double esc = m->e.escala;
+    double dx = x3 - m->px, dy = y3 - m->py, len2 = dx * dx + dy * dy;
+    double tol = 1e-2 / (esc > 0 ? esc : 1.0);
+    double c1 = (x1 - m->px) * dy - (y1 - m->py) * dx;
+    double c2 = (x2 - m->px) * dy - (y2 - m->py) * dx;
+    if (len2 > 0 ? (c1 * c1 <= tol * tol * len2 && c2 * c2 <= tol * tol * len2)
+                 : ((x1 - m->px) * (x1 - m->px) + (y1 - m->py) * (y1 - m->py) <= tol * tol &&
+                    (x2 - m->px) * (x2 - m->px) + (y2 - m->py) * (y2 - m->py) <= tol * tol)) {
+        double minx = fmin(m->px, x3) - tol, maxx = fmax(m->px, x3) + tol;
+        double miny = fmin(m->py, y3) - tol, maxy = fmax(m->py, y3) + tol;
+        if (x1 >= minx && x1 <= maxx && x2 >= minx && x2 <= maxx &&
+            y1 >= miny && y1 <= maxy && y2 >= miny && y2 <= maxy) {
+            punto_dev(m, x3, y3);
+            m->px = x3;
+            m->py = y3;
+            return;
+        }
+    }
     // Aplanado con tantos tramos como pida su tamaño en píxeles.
-    double esc = mat_escala(m->e.ctm);
     double tam = (fabs(x1 - m->px) + fabs(y1 - m->py) + fabs(x2 - x1) + fabs(y2 - y1) + fabs(x3 - x2) + fabs(y3 - y2)) * esc;
     int n = (int)fmin(64, fmax(2, ceil(sqrt(tam) * 1.5)));
     for (int i = 1; i <= n; i++) {
@@ -1444,15 +2415,339 @@ static void curva(Motor *m, double x1, double y1, double x2, double y2, double x
     m->py = y3;
 }
 
-static int textura_pantalla(Motor *m, Textura *t, float alfa) {
-    // Textura del tamaño del lienzo compuesta encima (sombreados, patrones e imágenes a toda página).
-    vec_push(m->tex, *t);
+static void vaciar_curvas_pend(Motor *m) {
+    int k = m->ncurvas;
+    if (!k) return;
+    m->ncurvas = 0;
+    double px = m->ix, py = m->iy;
+    m->px = px; m->py = py;
+    for (int i = 0; i < k; i++)
+        curva(m, m->curvas_pend[i][0], m->curvas_pend[i][1], m->curvas_pend[i][2], m->curvas_pend[i][3],
+              m->curvas_pend[i][4], m->curvas_pend[i][5]);
+}
+
+// --------------------------------------------------------------------------------- caché de Form XObjects entre páginas
+
+enum { MAX_FORMAS_CACHE = 4 };
+typedef struct {
+    Doc *d;
+    int num;
+    Mat ctm;
+    int x0, y0;
+    Textura t;
+} FormaEnt;
+static FormaEnt formas_cache[MAX_FORMAS_CACHE];
+static int nformas_cache;
+
+void motor_cerrar(void) {
+    for (int i = 0; i < nformas_cache; i++) free(formas_cache[i].t.px);
+    nformas_cache = 0;
+}
+
+typedef struct {
+    Motor *sub;
+    uint8_t *rgba;
+    int grupo;
+} FormaTira;
+
+static void tarea_forma_tira(void *datos, size_t g) {
+    FormaTira *ft = datos;
+    Motor *m = ft->sub;
+    Primitivas *p = &m->prim;
+    int b0 = (int)g * ft->grupo, b1 = MIN(p->nfranjas, b0 + ft->grupo), k = b1 - b0;
+    int f0 = b0 * ALTO_FRANJA, f1 = MIN(m->lienzo.h, b1 * ALTO_FRANJA), w = m->lienzo.w;
+    const uint8_t *cur[MAX_GRUPO + 1], *fin[MAX_GRUPO + 1];
+    int vacio = p->largas.n == 0;
+    for (int i = 0; i < k; i++) {
+        cur[i] = p->franja[b0 + i].v;
+        fin[i] = cur[i] + p->franja[b0 + i].n;
+        if (cur[i] < fin[i]) vacio = 0;
+    }
+    cur[k] = p->largas.v;
+    fin[k] = cur[k] + p->largas.n;
+    if (vacio) return;
+    size_t npx = (size_t)w * (size_t)(f1 - f0);
+    Lienzo l = {w, m->lienzo.h, xcalloc(npx * 3, sizeof(float)), f0, xcalloc(npx, sizeof(float))};
+    for (;;) {
+        int mejor = -1;
+        uint32_t orden = UINT32_MAX;
+        for (int i = 0; i <= k; i++)
+            if (cur[i] < fin[i] && ((const Cab *)cur[i])->orden <= orden) {
+                orden = ((const Cab *)cur[i])->orden;
+                mejor = i;
+            }
+        if (mejor < 0) break;
+        const Cab *c = (const Cab *)cur[mejor];
+        cur[mejor] += sizeof(Cab) + c->tam;
+        if (!(c->fila0 < f1 && c->fila1 > f0)) continue;
+        pintar(m, &l, f0, f1, c);
+    }
+    uint8_t *q = ft->rgba + (size_t)f0 * (size_t)w * 4;
+    const float *px = l.px, *al = l.alfa;
+    for (size_t i = 0; i < npx; i++, px += 3, q += 4) {
+        float av = al[i];
+        if (av <= 0.0f) continue;
+        float r = px[0] * 255.0f + 0.5f, gg = px[1] * 255.0f + 0.5f, bb = px[2] * 255.0f + 0.5f, aa = av * 255.0f + 0.5f;
+        q[0] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+        q[1] = (uint8_t)(gg < 0 ? 0 : gg > 255 ? 255 : gg);
+        q[2] = (uint8_t)(bb < 0 ? 0 : bb > 255 ? 255 : bb);
+        q[3] = (uint8_t)(aa < 0 ? 0 : aa > 255 ? 255 : aa);
+    }
+    free(l.px);
+    free(l.alfa);
+}
+
+static int interpretar(Motor *m, const Codigo *c);
+static void liberar(Motor *m);
+
+// Dibuja (o recupera de la caché) un Form XObject sencillo sin grupo ni sub-XObjects en RGBA premultiplicada.
+static int forma_motor_obtener(Motor *m, Obj *o, Mat ctm, int *x0_out, int *y0_out, Textura *t_out) {
+    if (m->en_forma || !es_flujo(o) || !o->dic.num || !es_nombre(dic_get(m->d, o, "Subtype"), "Form")) return 0;
+    if (dic_crudo(o, "Group") || dic_crudo(o, "SMask") || dic_crudo(o, "OC")) return 0;
+    Obj *res = dic_get(m->d, o, "Resources");
+    if (es_dic(res) && (dic_crudo(res, "XObject") || dic_crudo(res, "ExtGState") || dic_crudo(res, "Shading") || dic_crudo(res, "Pattern")))
+        return 0;
+    double bb[4];
+    if (!lista_nums(m->d, dic_get(m->d, o, "BBox"), bb, 4)) return 0;
+    Mat fm = MAT_ID;
+    double mv[6];
+    if (lista_nums(m->d, dic_get(m->d, o, "Matrix"), mv, 6)) fm = (Mat){mv[0], mv[1], mv[2], mv[3], mv[4], mv[5]};
+    Mat total = mat_mul(fm, ctm);
+    double px0 = INFINITY, py0 = INFINITY, px1 = -INFINITY, py1 = -INFINITY;
+    for (int k = 0; k < 4; k++) {
+        double x, y;
+        mat_pt(total, bb[k & 1 ? 2 : 0], bb[k & 2 ? 3 : 1], &x, &y);
+        if (x < px0) px0 = x;
+        if (x > px1) px1 = x;
+        if (y < py0) py0 = y;
+        if (y > py1) py1 = y;
+    }
+    int ix0 = MAX(0, (int)floor(px0)), iy0 = MAX(0, (int)floor(py0));
+    int ix1 = MIN(m->lienzo.w, (int)ceil(px1)), iy1 = MIN(m->lienzo.h, (int)ceil(py1));
+    int bw = ix1 - ix0, bh = iy1 - iy0;
+    if (bw <= 0 || bh <= 0 || (size_t)bw * (size_t)bh > (16u << 20)) return 0;
+
+    // En la pasada de tanteo basta comprobar que el formulario es traducible sin texto/recursos raros;
+    // se evita rasterizar antes de decidir la ruta.
+    m->texturas++;
+    if (m->contar) {
+        for (int i = 0; i < nformas_cache; i++)
+            if (formas_cache[i].d == m->d && formas_cache[i].num == o->dic.num) return 1;
+        size_t flen = 0;
+        uint8_t *fd = flujo_datos(m->d, o, &flen, (size_t)16 << 20);
+        if (!fd) return 0;
+        // Comprobar rápidamente que define color propio antes de pintar (sin heredar color del llamante).
+        Cursor cur = {fd, fd + flen};
+        Token tok;
+        int ok = 1, tiene_rell = 0, tiene_traz = 0, tiene_w = 0;
+        while (ok) {
+            TokClase kc = token(&cur, &tok);
+            if (kc == TK_FIN) break;
+            if (kc != TK_OP) continue;
+            if (op_es(&tok, "rg") || op_es(&tok, "g") || op_es(&tok, "sc") || op_es(&tok, "scn")) tiene_rell = 1;
+            else if (op_es(&tok, "RG") || op_es(&tok, "G") || op_es(&tok, "SC") || op_es(&tok, "SCN")) tiene_traz = 1;
+            else if (op_es(&tok, "w")) tiene_w = 1;
+            else if (op_es(&tok, "f") || op_es(&tok, "F") || op_es(&tok, "f*")) ok = tiene_rell;
+            else if (op_es(&tok, "S") || op_es(&tok, "s")) ok = tiene_traz && tiene_w;
+            else if (op_es(&tok, "B") || op_es(&tok, "B*") || op_es(&tok, "b") || op_es(&tok, "b*")) ok = tiene_rell && tiene_traz && tiene_w;
+            else if (op_es(&tok, "BT") || op_es(&tok, "Do") || op_es(&tok, "gs") || op_es(&tok, "sh") || op_es(&tok, "W") || op_es(&tok, "W*")) ok = 0;
+        }
+        free(fd);
+        return ok;
+    }
+
+    // Buscar en caché por documento, número de objeto y matriz exacta.
+    for (int i = 0; i < nformas_cache; i++) {
+        FormaEnt *fe = formas_cache + i;
+        if (fe->d == m->d && fe->num == o->dic.num && fe->x0 == ix0 && fe->y0 == iy0 &&
+            fe->t.w == bw && fe->t.h == bh && !memcmp(&fe->ctm, &total, sizeof total)) {
+            *x0_out = fe->x0; *y0_out = fe->y0; *t_out = fe->t;
+            return 1;
+        }
+    }
+
+    size_t flen = 0;
+    uint8_t *fd = flujo_datos(m->d, o, &flen, (size_t)16 << 20);
+    if (!fd) return 0;
+
+    Geo gsub = *m->geo;
+    gsub.w = bw; gsub.h = bh;
+    gsub.ctm = mat_mul(total, (Mat){1, 0, 0, 1, -ix0, -iy0});
+    Motor sub = {.d = m->d, .puente = m->puente, .pagina = m->pagina, .geo = &gsub, .en_forma = 1, .recursos_forma = res};
+    sub.crec = 32;
+    sub.rec = xcalloc((size_t)sub.crec, sizeof(Recurso));
+    sub.lienzo.w = bw; sub.lienzo.h = bh;
+    sub.tiras = 1;
+    sub.prim.nfranjas = (bh + ALTO_FRANJA - 1) / ALTO_FRANJA;
+    sub.prim.franja = xcalloc((size_t)sub.prim.nfranjas, sizeof *sub.prim.franja);
+    sub.cod = xcalloc(1, sizeof(Codigo));
+    sub.ncod = 1;
+    traducir(&sub, sub.cod, fd, flen, 1);
+    free(fd);
+    int ok = !sub.cod[0].motivo && sub.cod[0].limpio;
+    if (ok) {
+        estado_inicial(&sub);
+        ok = interpretar(&sub, sub.cod) && !sub.motivo && !sub.rec_msk.activo && !sub.puntos.activo;
+    }
+    Textura tex = {0};
+    if (ok) {
+        vaciar_banda(&sub);
+        tex.w = bw; tex.h = bh; tex.n = 4;
+        tex.px = xcalloc((size_t)bw * (size_t)bh, 4);
+        int tareas = 2 * nucleos();
+        int gr = MAX(1, MIN(MAX_GRUPO, sub.prim.nfranjas / tareas));
+        FormaTira ft = {&sub, tex.px, gr};
+        paralelo((size_t)(sub.prim.nfranjas + gr - 1) / (size_t)gr, &ft, tarea_forma_tira);
+    }
+    liberar(&sub);
+    if (!ok) return 0;
+
+    if (nformas_cache == MAX_FORMAS_CACHE) {
+        free(formas_cache[0].t.px);
+        memmove(formas_cache, formas_cache + 1, sizeof(FormaEnt) * (MAX_FORMAS_CACHE - 1));
+        nformas_cache--;
+    }
+    formas_cache[nformas_cache++] = (FormaEnt){m->d, o->dic.num, total, ix0, iy0, tex};
+    *x0_out = ix0; *y0_out = iy0; *t_out = tex;
+    return 1;
+}
+
+static int textura_en(Motor *m, const Textura *t, int x0, int y0, float alfa, int prestada) {
+    TexRef tr = {*t, x0, y0, prestada};
+    vec_push(m->tex, tr);
     static const float nada[3] = {0, 0, 0};
-    void *d = primitiva(m, PR_TEXTURA, 0, 0, m->lienzo.h, nada, alfa, sizeof(size_t));
+    void *d = primitiva(m, PR_TEXTURA, 0, y0, y0 + t->h, nada, alfa, sizeof(size_t));
     if (!d) return 0;
-    // Se guarda el índice, no el puntero: el vector de texturas puede moverse antes de rasterizar.
     size_t idx = m->tex.n - 1;
     memcpy(d, &idx, sizeof idx);
+    return 1;
+}
+
+static int textura_pantalla(Motor *m, Textura *t, float alfa) {
+    return textura_en(m, t, 0, 0, alfa, 0);
+}
+
+// Relleno con patrón de mosaico sobre un camino cualquiera (incluso con agujeros o regla par-impar).
+static int rellenar_patron(Motor *m, Obj *pat, int par_impar, float alfa) {
+    if (!es_dic(pat) || !pat->dic.num || !patron_admitido(m->d, pat)) return 0;
+    m->texturas++;
+    if (m->contar) return 1;
+    int w = m->lienzo.w, h = m->lienzo.h;
+    if (cubre_lienzo(m)) {
+        Textura t;
+        if (!patron_dibujar(m->d, pat, m->geo->ctm, 0, 0, w, h, &t)) return 0;
+        textura_pantalla(m, &t, alfa);
+        return 1;
+    }
+    int ns = (int)m->subs.n;
+    // Atajo exacto para dos rectángulos alineados con regla par-impar (cuadro con agujero): sin máscara flotante.
+    if (par_impar && ns == 2 && m->subs.v[0].rect == 2 && m->subs.v[1].rect == 2) {
+        const double *r0 = contorno(m, 0, &(int){0});
+        double ax0 = fmin(r0[0], r0[4]), ay0 = fmin(r0[1], r0[5]), ax1 = fmax(r0[0], r0[4]), ay1 = fmax(r0[1], r0[5]);
+        const double *r1 = contorno(m, 1, &(int){0});
+        double bx0 = fmin(r1[0], r1[4]), by0 = fmin(r1[1], r1[5]), bx1 = fmax(r1[0], r1[4]), by1 = fmax(r1[1], r1[5]);
+        // Ordenar: exterior en a, interior en b (si uno contiene al otro y ambos caen en píxeles enteros).
+        if (bx0 <= ax0 && by0 <= ay0 && bx1 >= ax1 && by1 >= ay1) {
+            double t;
+            t = ax0; ax0 = bx0; bx0 = t; t = ay0; ay0 = by0; by0 = t;
+            t = ax1; ax1 = bx1; bx1 = t; t = ay1; ay1 = by1; by1 = t;
+        }
+        int iax0 = (int)llround(ax0), iay0 = (int)llround(ay0), iax1 = (int)llround(ax1), iay1 = (int)llround(ay1);
+        int ibx0 = (int)llround(bx0), iby0 = (int)llround(by0), ibx1 = (int)llround(bx1), iby1 = (int)llround(by1);
+        if (bx0 >= ax0 && by0 >= ay0 && bx1 <= ax1 && by1 <= ay1 &&
+            fabs(ax0 - iax0) < 1e-4 && fabs(ay0 - iay0) < 1e-4 && fabs(ax1 - iax1) < 1e-4 && fabs(ay1 - iay1) < 1e-4 &&
+            fabs(bx0 - ibx0) < 1e-4 && fabs(by0 - iby0) < 1e-4 && fabs(bx1 - ibx1) < 1e-4 && fabs(by1 - iby1) < 1e-4) {
+            int cx0 = MAX(0, iax0), cy0 = MAX(0, iay0), cx1 = MIN(w, iax1), cy1 = MIN(h, iay1);
+            int cw = cx1 - cx0, ch = cy1 - cy0;
+            if (cw <= 0 || ch <= 0) return 1;
+            Textura t;
+            if (!patron_dibujar(m->d, pat, m->geo->ctm, cx0, cy0, cw, ch, &t)) return 0;
+            if (t.n == 3) {
+                size_t npx = (size_t)cw * (size_t)ch;
+                uint8_t *rgba = xmalloc(npx * 4);
+                for (size_t i = 0; i < npx; i++) {
+                    rgba[4 * i + 0] = t.px[3 * i + 0];
+                    rgba[4 * i + 1] = t.px[3 * i + 1];
+                    rgba[4 * i + 2] = t.px[3 * i + 2];
+                    rgba[4 * i + 3] = 255;
+                }
+                free(t.px);
+                t.px = rgba;
+                t.n = 4;
+            }
+            int hx0 = MAX(cx0, ibx0) - cx0, hy0 = MAX(cy0, iby0) - cy0;
+            int hx1 = MIN(cx1, ibx1) - cx0, hy1 = MIN(cy1, iby1) - cy0;
+            if (hx0 < hx1 && hy0 < hy1)
+                for (int y = hy0; y < hy1; y++)
+                    memset(t.px + ((size_t)y * (size_t)cw + (size_t)hx0) * 4, 0, (size_t)(hx1 - hx0) * 4);
+            textura_en(m, &t, cx0, cy0, alfa, 0);
+            return 1;
+        }
+    }
+    double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+    VEC(float) pts = {0};
+    VEC(int) ini = {0};
+    for (int i = 0; i < ns; i++) {
+        int n;
+        const double *p = contorno(m, i, &n);
+        if (n < 3) continue;
+        vec_push(ini, (int)(pts.n / 2));
+        vec_hueco(pts, (size_t)(2 * n));
+        for (int k = 0; k < n; k++) {
+            double px = p[2 * k], py = p[2 * k + 1];
+            x0 = fmin(x0, px); x1 = fmax(x1, px);
+            y0 = fmin(y0, py); y1 = fmax(y1, py);
+            pts.v[pts.n++] = (float)px;
+            pts.v[pts.n++] = (float)py;
+        }
+    }
+    if (!ini.n) { free(pts.v); free(ini.v); return 1; }
+    vec_push(ini, (int)(pts.n / 2));
+    int bx0 = MAX(0, (int)floor(x0)), by0 = MAX(0, (int)floor(y0));
+    int bx1 = MIN(w, (int)ceil(x1)), by1 = MIN(h, (int)ceil(y1));
+    int bw = bx1 - bx0, bh = by1 - by0;
+    if (bw <= 0 || bh <= 0) { free(pts.v); free(ini.v); return 1; }
+    for (size_t i = 0; i < pts.n; i += 2) { pts.v[i] -= (float)bx0; pts.v[i + 1] -= (float)by0; }
+    Textura t;
+    if (!patron_dibujar(m->d, pat, m->geo->ctm, bx0, by0, bw, bh, &t)) {
+        free(pts.v); free(ini.v);
+        return 0;
+    }
+    // Cobertura exacta del camino sobre el rectángulo [bx0, bx1) x [by0, by1).
+    Lienzo msk = {bw, bh, xcalloc((size_t)bw * (size_t)bh * 3, sizeof(float)), 0, NULL};
+    static const float uno[3] = {1, 1, 1};
+    pintar_poligonos(&msk, 0, bh, pts.v, ini.v, (int)ini.n - 1, par_impar, uno, 1.0f);
+    free(pts.v);
+    free(ini.v);
+    size_t npx = (size_t)bw * (size_t)bh;
+    if (t.n == 3) {
+        uint8_t *rgba = xmalloc(npx * 4);
+        for (size_t i = 0; i < npx; i++) {
+            float c = msk.px[3 * i];
+            rgba[4 * i + 0] = (uint8_t)(t.px[3 * i + 0] * c + 0.5f);
+            rgba[4 * i + 1] = (uint8_t)(t.px[3 * i + 1] * c + 0.5f);
+            rgba[4 * i + 2] = (uint8_t)(t.px[3 * i + 2] * c + 0.5f);
+            rgba[4 * i + 3] = (uint8_t)(255.0f * c + 0.5f);
+        }
+        free(t.px);
+        t.px = rgba;
+        t.n = 4;
+    } else {
+        for (size_t i = 0; i < npx; i++) {
+            float c = msk.px[3 * i];
+            if (c >= 1.0f) continue;
+            if (c <= 0.0f) {
+                t.px[4 * i + 0] = t.px[4 * i + 1] = t.px[4 * i + 2] = t.px[4 * i + 3] = 0;
+            } else {
+                t.px[4 * i + 0] = (uint8_t)(t.px[4 * i + 0] * c + 0.5f);
+                t.px[4 * i + 1] = (uint8_t)(t.px[4 * i + 1] * c + 0.5f);
+                t.px[4 * i + 2] = (uint8_t)(t.px[4 * i + 2] * c + 0.5f);
+                t.px[4 * i + 3] = (uint8_t)(t.px[4 * i + 3] * c + 0.5f);
+            }
+        }
+    }
+    free(msk.px);
+    textura_en(m, &t, bx0, by0, alfa, 0);
     return 1;
 }
 
@@ -1466,6 +2761,7 @@ static int interpretar(Motor *m, const Codigo *c) {
         int op = ops[i];
         switch (op) {
         case C_RECT: {
+            if (m->ncurvas) vaciar_curvas_pend(m);
             double x = a[0], y = a[1], w = a[2], h = a[3];
             if (alineada(e->ctm)) {
                 nuevo_sub(m, 2);
@@ -1484,6 +2780,7 @@ static int interpretar(Motor *m, const Codigo *c) {
             break;
         }
         case C_MOVER:
+            if (m->ncurvas) vaciar_curvas_pend(m);
             nuevo_sub(m, 0);
             punto_dev(m, a[0], a[1]);
             m->px = m->ix = a[0];
@@ -1491,6 +2788,7 @@ static int interpretar(Motor *m, const Codigo *c) {
             m->abierto = 1;
             break;
         case C_LINEA:
+            if (m->ncurvas) vaciar_curvas_pend(m);
             if (!m->subs.n) m->motivo = "línea sin punto de partida";
             else {
                 if (!m->abierto) {
@@ -1510,16 +2808,27 @@ static int interpretar(Motor *m, const Codigo *c) {
             if (!m->subs.n) m->motivo = "curva sin punto de partida";
             else {
                 if (!m->abierto) {
+                    if (m->ncurvas) vaciar_curvas_pend(m);
                     nuevo_sub(m, 0);
                     punto_dev(m, m->ix, m->iy);
                     m->abierto = 1;
                 }
-                if (op == C_CURVA) curva(m, a[0], a[1], a[2], a[3], a[4], a[5]);
-                else if (op == C_CURVA_V) curva(m, m->px, m->py, a[0], a[1], a[2], a[3]);
-                else curva(m, a[0], a[1], a[2], a[3], a[2], a[3]);
+                double x1, y1, x2, y2, x3, y3;
+                if (op == C_CURVA) { x1 = a[0]; y1 = a[1]; x2 = a[2]; y2 = a[3]; x3 = a[4]; y3 = a[5]; }
+                else if (op == C_CURVA_V) { x1 = m->px; y1 = m->py; x2 = a[0]; y2 = a[1]; x3 = a[2]; y3 = a[3]; }
+                else { x1 = a[0]; y1 = a[1]; x2 = a[2]; y2 = a[3]; x3 = a[2]; y3 = a[3]; }
+                if (m->subs.n == 1 && m->pts.n == 2 && m->ncurvas < 16) {
+                    double *cp = m->curvas_pend[m->ncurvas++];
+                    cp[0] = x1; cp[1] = y1; cp[2] = x2; cp[3] = y2; cp[4] = x3; cp[5] = y3;
+                    m->px = x3; m->py = y3;
+                } else {
+                    if (m->ncurvas) vaciar_curvas_pend(m);
+                    curva(m, x1, y1, x2, y2, x3, y3);
+                }
             }
             break;
         case C_CERRAR:
+            if (m->ncurvas) vaciar_curvas_pend(m);
             if (m->subs.n) {
                 m->subs.v[m->subs.n - 1].cerrado = 1;
                 m->px = m->ix;
@@ -1529,29 +2838,32 @@ static int interpretar(Motor *m, const Codigo *c) {
             break;
         case C_PINTAR: {
             int modo = (int)a[0];
+            if (m->ncurvas) {
+                if (modo == 0) m->ncurvas = 0;  // `n` (descartar camino tras W n): no aplanar nunca
+                else vaciar_curvas_pend(m);
+            }
             if (m->subs.n && m->pts.n / 2 < MAX_CAMINO) {
                 Sub fin = {(int)(m->pts.n / 2), 0, 0};
                 vec_push(m->subs, fin);
                 m->subs.n--;
                 if (modo & P_RELLENA) {
                     if (e->patron >= 0) {
-                        // Relleno con un patrón de mosaico: solo si la figura cubre el lienzo entero.
                         Obj *pat = m->rec[e->patron].obj;
-                        int cubre = cubre_lienzo(m);
-                        if (!cubre || !es_dic(pat) || !pat->dic.num || !patron_admitido(m->d, pat))
+                        if (!rellenar_patron(m, pat, (modo & P_PAR_IMPAR) != 0, e->alfa_rell))
                             m->motivo = "relleno con patrón";
-                        else {
-                            m->texturas++;
-                            Textura t;
-                            if (!m->contar) {
-                                if (!patron_dibujar(m->d, pat, m->geo->ctm, 0, 0, m->lienzo.w, m->lienzo.h, &t)) m->motivo = "patrón";
-                                else textura_pantalla(m, &t, e->alfa_rell);
-                            }
-                        }
                     } else
                         rellenar(m, (modo & P_PAR_IMPAR) != 0);
                 }
-                if ((modo & P_TRAZA) && !m->motivo) trazar(m, (modo & P_CIERRA) != 0);
+                if ((modo & P_TRAZA) && !m->motivo) {
+                    // También recoger trazos de longitud cero si no llegaron fundidos (p. ej. separados por borde de lote).
+                    if (!(modo & P_RELLENA) && m->subs.n == 1 && m->subs.v[0].rect == 0 &&
+                        m->pts.n == 4 && m->pts.v[0] == m->pts.v[2] && m->pts.v[1] == m->pts.v[3]) {
+                        punto_cero(m, m->px, m->py);
+                    } else {
+                        if (m->puntos.activo) puntos_revelar(m);
+                        trazar(m, (modo & P_CIERRA) != 0);
+                    }
+                }
             } else if (m->subs.n)
                 m->motivo = "camino desmesurado";
             m->pts.n = m->subs.n = m->exactos.n = 0;
@@ -1593,16 +2905,40 @@ static int interpretar(Motor *m, const Codigo *c) {
             if (m->npila == 64) m->motivo = "demasiados q anidados";
             else m->pila[m->npila++] = *e;
             break;
+        case C_PUNTO:
+            if (m->subs.n) {
+                // Había un camino abierto antes: ejecutar como m l S normal.
+                nuevo_sub(m, 0);
+                punto_dev(m, a[0], a[1]);
+                punto_dev(m, a[0], a[1]);
+                m->px = m->ix = a[0];
+                m->py = m->iy = a[1];
+                Sub fin = {(int)(m->pts.n / 2), 0, 0};
+                vec_push(m->subs, fin);
+                m->subs.n--;
+                if (m->puntos.activo) puntos_revelar(m);
+                trazar(m, 0);
+                m->pts.n = m->subs.n = m->exactos.n = 0;
+                m->con_exactos = 1;
+                m->abierto = 0;
+            } else {
+                m->px = m->ix = a[0];
+                m->py = m->iy = a[1];
+                punto_cero(m, a[0], a[1]);
+            }
+            break;
         case C_RESTAURAR:
+            if (m->rec_msk.activo && m->npila <= m->rec_msk.npila_ini) rec_vaciar(m);
             if (m->npila) *e = m->pila[--m->npila];
             break;
         case C_MATRIZ:
             if (m->subs.n) m->motivo = "cm a mitad de un camino";
             e->ctm = mat_mul((Mat){a[0], a[1], a[2], a[3], a[4], a[5]}, e->ctm);
+            e->escala = mat_escala(e->ctm);
             break;
         case C_RECORTE: {
-            // Solo el recorte que no recorta: un rectángulo que contiene todo el lienzo.
-            if (!cubre_lienzo(m)) m->motivo = "recorte";
+            if (m->puntos.activo) puntos_revelar(m);
+            rec_aplicar(m, (int)a[0]);
             break;
         }
         case C_TEXTO_INI:
@@ -1611,7 +2947,10 @@ static int interpretar(Motor *m, const Codigo *c) {
             break;
         case C_TEXTO_FIN: m->en_texto = 0; break;
         case C_FUENTE:
-            e->fuente = (int)a[0];
+            if (e->fuente != (int)a[0]) {
+                e->fuente = (int)a[0];
+                e->fuente_ptr = NULL;
+            }
             e->cuerpo = a[1];
             break;
         case C_TD_INTERLINEA: e->tl = -a[1];  // y sigue como Td
@@ -1654,20 +2993,32 @@ static int interpretar(Motor *m, const Codigo *c) {
             break;
         }
         case C_OBJETO: {
-            // Una imagen enorme que cubre exactamente el lienzo.
+            // Imagen grande alineada con los píxeles, o Form XObject sencillo (cacheado entre páginas).
             Obj *o = m->rec[(int)a[0]].obj;
             Mat c2 = e->ctm;
-            int cubre = c2.b == 0 && c2.c == 0 && fabs(c2.e) < 1e-3 && fabs(c2.a - m->lienzo.w) < 1e-2 && fabs(c2.d + m->lienzo.h) < 1e-2 &&
-                        fabs(c2.f - m->lienzo.h) < 1e-3;
-            if (!cubre || !es_flujo(o) || !es_nombre(dic_get(m->d, o, "Subtype"), "Image") || !imagen_admitida(m->d, o) ||
-                num(dic_get(m->d, o, "Width"), 0) < m->lienzo.w || num(dic_get(m->d, o, "Height"), 0) < m->lienzo.h)
+            if (es_flujo(o) && es_nombre(dic_get(m->d, o, "Subtype"), "Form")) {
+                int fx0 = 0, fy0 = 0;
+                Textura ft = {0};
+                if (!forma_motor_obtener(m, o, c2, &fx0, &fy0, &ft)) m->motivo = "XObject";
+                else if (!m->contar) textura_en(m, &ft, fx0, fy0, e->alfa_rell, 1);
+                break;
+            }
+            int ix0 = (int)llround(c2.e), iy0 = (int)llround(c2.f + c2.d);
+            int iw = (int)llround(c2.a), ih = (int)llround(-c2.d);
+            int alineada_img = c2.b == 0 && c2.c == 0 && c2.a > 0 && c2.d < 0 &&
+                               fabs(c2.e - ix0) < 1e-2 && fabs((c2.f + c2.d) - iy0) < 1e-2 &&
+                               fabs(c2.a - iw) < 1e-2 && fabs(-c2.d - ih) < 1e-2 &&
+                               iw >= 1 && ih >= 1 && ix0 >= 0 && iy0 >= 0 &&
+                               ix0 + iw <= m->lienzo.w && iy0 + ih <= m->lienzo.h;
+            if (!alineada_img || !es_flujo(o) || !es_nombre(dic_get(m->d, o, "Subtype"), "Image") || !imagen_admitida(m->d, o) ||
+                num(dic_get(m->d, o, "Width"), 0) < iw || num(dic_get(m->d, o, "Height"), 0) < ih)
                 m->motivo = "XObject";
             else {
                 m->texturas++;
                 Textura t;
                 if (!m->contar) {
-                    if (!imagen_reducir(m->d, o, m->lienzo.w, m->lienzo.h, &t)) m->motivo = "imagen";
-                    else textura_pantalla(m, &t, e->alfa_rell);
+                    if (!imagen_reducir(m->d, o, iw, ih, &t)) m->motivo = "imagen";
+                    else textura_en(m, &t, ix0, iy0, e->alfa_rell, 0);
                 }
             }
             break;
@@ -1802,8 +3153,16 @@ static void liberar(Motor *m) {
     for (int b = 0; b < m->prim.nfranjas; b++) free(m->prim.franja[b].v);
     free(m->prim.franja);
     free(m->prim.largas.v);
-    for (size_t i = 0; i < m->tex.n; i++) free(m->tex.v[i].px);
+    for (size_t i = 0; i < m->tex.n; i++)
+        if (!m->tex.v[i].prestada) free(m->tex.v[i].t.px);
     free(m->tex.v);
+    free(m->rec_msk.mask);
+    free(m->rec_msk.acc);
+    free(m->rec_msk.cov);
+    free(m->rec_msk.rx0);
+    free(m->rec_msk.rx1);
+    free(m->puntos.v.v);
+    free(m->puntos.mask);
 }
 
 enum { TAM_STREAMING = 1 << 20 };
@@ -1881,8 +3240,9 @@ int motor_dibujar(Doc *d, Puente *puente, const Pagina *pg, const Geo *g, Imagen
                 if (pesada) {
                     // Una sola pasada: sin lienzo completo, cada tira va directa a la imagen final.
                     m.contar = 0;
-                    m.tiras = m.segmentos < 4e6 && m.finos < 4096;
+                    m.tiras = m.segmentos < 4e6 && m.finos < 4096 && m.recortes == 0;
                     m.segmentos = m.finos = m.guiones_est = m.texturas = 0;
+                    m.recortes = 0;
                     if (m.tiras)
                         m.salida = xmalloc((size_t)g->w * (size_t)g->h * 3);
                     else {
@@ -1891,7 +3251,11 @@ int motor_dibujar(Doc *d, Puente *puente, const Pagina *pg, const Geo *g, Imagen
                     }
                     estado_inicial(&m);
                     hecho = interpretar(&m, m.cod);
-                    if (hecho) rasterizar(&m);
+                    if (hecho) {
+                        puntos_revelar(&m);
+                        rec_vaciar(&m);
+                        rasterizar(&m);
+                    }
                 }
             } else if (m.cod[0].motivo)
                 m.motivo = m.cod[0].motivo;
@@ -1929,6 +3293,8 @@ int motor_dibujar(Doc *d, Puente *puente, const Pagina *pg, const Geo *g, Imagen
             else if (!m.cod[0].limpio)
                 m.motivo = "contenido cortado";
             else if (interpretar(&m, m.cod)) {
+                puntos_revelar(&m);
+                rec_vaciar(&m);
                 rasterizar(&m);
                 hecho = 1;
             }

@@ -483,6 +483,8 @@ typedef struct {
     const uint8_t *tipos;  // tipo de cada ranura de entrada, desde la cima
     int max_ent;
     int error;
+    int param_pos;   // índice del token numérico sustituido por el parámetro (si param_slot > 0)
+    int param_slot;  // > 0: ranura N_ENT usada para el parámetro variable de la vuelta
 } Sim;
 
 // Garantiza m elementos en la pila sacando ranuras de entrada por debajo.
@@ -557,7 +559,10 @@ static int ejecutar(Sim *s, Pila *p, const Item *it, int n) {
     for (int i = 0; i < n && !s->error; i++) {
         if (g->n > MAX_NODOS) return s->error = 1, 0;
         if (it[i].clase == 0) {
-            meter(s, p, nodo(g, N_K, TY_NUM, 0, 0, 0, it[i].v));
+            if (s->param_slot > 0 && i == s->param_pos)
+                meter(s, p, nodo(g, N_ENT, TY_NUM, s->param_slot, 0, 0, 0));
+            else
+                meter(s, p, nodo(g, N_K, TY_NUM, 0, 0, 0, it[i].v));
             continue;
         }
         if (it[i].clase == 2) {
@@ -678,30 +683,31 @@ static int ejecutar(Sim *s, Pila *p, const Item *it, int n) {
 }
 
 // Dos bloques con distinta longitud o distintas maniobras de pila pueden calcular lo mismo.
-// El primer condicional queda en el prefijo: fija los tipos de entrada y delimita el comienzo
-// del siguiente bloque. Ejecutamos cada candidato sobre las mismas entradas simbólicas.
-// nodo() asigna el mismo identificador a expresiones iguales, así que comparamos la pila
-// de salida completa, incluidas ambas ramas. Una diferencia deja el resto en el sufijo.
-static int repetir_condicionales(const Lista *l, const uint8_t *entradas, int nent,
-                                int *ini, int *periodo, int *desde) {
+// Si `desde_idx == 0`, el primer grupo de `paso_ifs` condicionales queda en el prefijo (fija los tipos
+// y la profundidad de entrada); si `desde_idx > 0`, los tipos y profundidad ya vienen dados por la etapa
+// anterior y el bucle empieza en `desde_idx`.
+static int repetir_condicionales_en(const Lista *l, int desde_idx, const uint8_t *entradas, int nent, int paso_ifs,
+                                    int *ini, int *periodo, int *desde) {
     Grafo g = {0};
-    Sim s = {&g, entradas, nent, 0};
+    Sim s = {&g, entradas, nent, 0, 0, 0};
     Pila p = {0};
-    int salida[MAX_PILA], inicio = 0, veces = 0, largo = 0, fin = 0;
+    int salida[MAX_PILA], inicio = desde_idx, veces = 0, largo = 0, fin = desde_idx, visto_pref = desde_idx > 0;
     uint8_t tipos[MAX_PILA];
-    // Bloques ya dados por buenos: uno escrito igual que otro calcula lo mismo, sin ejecutarlo.
+    if (desde_idx > 0) memcpy(tipos, entradas, (size_t)nent);
     enum { VISTOS = 64 };
     struct {
         int ini, n;
         uint64_t huella;
     } vistos[VISTOS];
-    int nvistos = 0;
-    for (int i = 0; i < l->n; i++) {
+    int nvistos = 0, cuenta_if = 0;
+    for (int i = desde_idx; i < l->n; i++) {
         if (l->v[i].clase != 1 || (l->v[i].op != P_IF && l->v[i].op != P_IFELSE)) continue;
+        if (++cuenta_if < paso_ifs) continue;
+        cuenta_if = 0;
         int n = i + 1 - fin;
         uint64_t hb = 11;
         for (int k = fin; k <= i; k++) hb = mezclar(hb, l->v[k].huella);
-        if (inicio) {
+        if (visto_pref && veces) {
             int visto = 0;
             for (int q = 0; q < nvistos && !visto; q++) {
                 if (vistos[q].huella != hb || vistos[q].n != n) continue;
@@ -715,7 +721,8 @@ static int repetir_condicionales(const Lista *l, const uint8_t *entradas, int ne
             }
         }
         if (!ejecutar(&s, &p, l->v + fin, n)) break;
-        if (!inicio) {
+        if (!visto_pref) {
+            visto_pref = 1;
             inicio = i + 1;
             int profundidad = nent - p.ent + p.n;
             if (!profundidad || !asegurar(&s, &p, profundidad)) break;
@@ -741,11 +748,186 @@ static int repetir_condicionales(const Lista *l, const uint8_t *entradas, int ne
     }
     free(g.v);
     free(g.tabla);
-    if (veces < 4 || fin - inicio <= *desde - *ini) return 0;
+    if (veces < 4) return 0;
     *ini = inicio;
     *periodo = largo;
     *desde = fin;
     return veces;
+}
+
+// Empareja estructuralmente dos grafos permitiendo una única constante que difiera (el parámetro por vuelta).
+static int emparejar_param(const Grafo *g1, int id1, const Grafo *g2, int id2,
+                           int *hay_p, double *p1, double *p2, int prof) {
+    if (prof > 64) return 0;
+    const Nodo *x = g1->v + id1, *y = g2->v + id2;
+    if (x->op != y->op || x->tipo != y->tipo) return 0;
+    if (x->op == N_ENT) return x->a == y->a;
+    if (x->op == N_K) {
+        if (x->k == y->k) return 1;
+        if (!*hay_p) {
+            *hay_p = 1;
+            *p1 = x->k;
+            *p2 = y->k;
+            return 1;
+        }
+        return x->k == *p1 && y->k == *p2;
+    }
+    int ar = aridad(x->op);
+    if (ar == 1) return emparejar_param(g1, x->a, g2, y->a, hay_p, p1, p2, prof + 1);
+    if (ar == 2) {
+        int hp = *hay_p; double a1 = *p1, a2 = *p2;
+        if (emparejar_param(g1, x->a, g2, y->a, hay_p, p1, p2, prof + 1) &&
+            emparejar_param(g1, x->b, g2, y->b, hay_p, p1, p2, prof + 1))
+            return 1;
+        if (x->op == N_ADD || x->op == N_MUL || x->op == N_EQ || x->op == N_NE) {
+            *hay_p = hp; *p1 = a1; *p2 = a2;
+            return emparejar_param(g1, x->a, g2, y->b, hay_p, p1, p2, prof + 1) &&
+                   emparejar_param(g1, x->b, g2, y->a, hay_p, p1, p2, prof + 1);
+        }
+        return 0;
+    }
+    return emparejar_param(g1, x->a, g2, y->a, hay_p, p1, p2, prof + 1) &&
+           emparejar_param(g1, x->b, g2, y->b, hay_p, p1, p2, prof + 1) &&
+           emparejar_param(g1, x->c, g2, y->c, hay_p, p1, p2, prof + 1);
+}
+
+// Busca un bucle largo cuyas rondas son estructuralmente iguales salvo un único literal numérico que varía
+// en cada vuelta (por ejemplo, claves por ronda de una red de Feistel).
+static int buscar_bucle_param(const Lista *l, const uint8_t *entradas, int nent,
+                              int *ini_out, int *fin_out, int *tpl_ini, int *tpl_n, int *tpl_ppos,
+                              double **params_out) {
+    if (l->n < 256) return 0;
+    int cnt_mod = 0, cnt_idiv = 0;
+    for (int i = 0; i < l->n; i++) {
+        if (l->v[i].clase != 1) continue;
+        if (l->v[i].op == P_MOD) cnt_mod++;
+        else if (l->v[i].op == P_IDIV) cnt_idiv++;
+    }
+    int delim = cnt_mod >= 64 ? P_MOD : cnt_idiv >= 64 ? P_IDIV : -1;
+    if (delim < 0) return 0;
+
+    // Localizar los tres primeros delimitadores: [0..d0] fija los tipos de pila; (d0..d1] y (d1..d2] definen la plantilla.
+    int d[3], nd = 0;
+    for (int i = 0; i < l->n && nd < 3; i++)
+        if (l->v[i].clase == 1 && l->v[i].op == delim) d[nd++] = i;
+    if (nd < 3) return 0;
+
+    Grafo gp = {0};
+    Sim sp = {&gp, entradas, nent, 0, 0, 0};
+    Pila pp = {0};
+    if (!ejecutar(&sp, &pp, l->v, d[0] + 1)) { free(gp.v); free(gp.tabla); return 0; }
+    int D = nent - pp.ent + pp.n;
+    if (D <= 0 || D > 16 || !asegurar(&sp, &pp, D)) { free(gp.v); free(gp.tabla); return 0; }
+    uint8_t tipos[MAX_PILA];
+    for (int j = 0; j < D; j++) tipos[j] = gp.v[pp.v[D - 1 - j]].tipo;
+    free(gp.v);
+    free(gp.tabla);
+
+    // Ejecutar ronda 1 y ronda 2 para encontrar la posición del parámetro variable.
+    int r1_ini = d[0] + 1, r1_n = d[1] - d[0];
+    int r2_ini = d[1] + 1, r2_n = d[2] - d[1];
+    Grafo g1 = {0}, g2 = {0};
+    Sim s1 = {&g1, tipos, D, 0, 0, 0}, s2 = {&g2, tipos, D, 0, 0, 0};
+    Pila p1 = {0}, p2 = {0};
+    int ok = ejecutar(&s1, &p1, l->v + r1_ini, r1_n) && p1.n == p1.ent && asegurar(&s1, &p1, D) &&
+             ejecutar(&s2, &p2, l->v + r2_ini, r2_n) && p2.n == p2.ent && asegurar(&s2, &p2, D);
+    int hay_p = 0;
+    double v1 = 0, v2 = 0;
+    for (int j = 0; ok && j < D; j++)
+        ok = emparejar_param(&g1, p1.v[j], &g2, p2.v[j], &hay_p, &v1, &v2, 0);
+    free(g1.v); free(g1.tabla);
+    free(g2.v); free(g2.tabla);
+    if (!ok || !hay_p) return 0;
+
+    // Encontrar qué token de la ronda 1 aporta `v1` y construir el grafo canónico de plantilla con N_ENT(D).
+    int ppos1 = -1;
+    for (int k = 0; k < r1_n; k++)
+        if (l->v[r1_ini + k].clase == 0 && l->v[r1_ini + k].v == v1) { ppos1 = k; break; }
+    if (ppos1 < 0) return 0;
+
+    Grafo gt = {0};
+    uint8_t tipos_p[MAX_PILA];
+    memcpy(tipos_p, tipos, (size_t)D);
+    tipos_p[D] = TY_NUM;
+    Sim st = {&gt, tipos_p, D, 0, ppos1, D};
+    Pila pt = {0};
+    if (!ejecutar(&st, &pt, l->v + r1_ini, r1_n) || pt.n != pt.ent || !asegurar(&st, &pt, D)) {
+        free(gt.v); free(gt.tabla);
+        return 0;
+    }
+    int sal_tpl[16];
+    memcpy(sal_tpl, pt.v, sizeof(int) * (size_t)D);
+
+    // Recorrer todas las rondas desde r1_ini usando caché de formas ya comprobadas.
+    enum { VISTOS_P = 64 };
+    struct {
+        int ini, n, ppos;
+        uint64_t huella;
+    } vp[VISTOS_P];
+    int nvp = 0;
+    VEC(double) params = {0};
+    int cur = r1_ini, fin = r1_ini;
+    for (int i = r1_ini; i < l->n; i++) {
+        if (l->v[i].clase != 1 || l->v[i].op != delim) continue;
+        int n = i + 1 - cur;
+        // Huella estructural: los números se comodinan con un valor fijo.
+        uint64_t hs = 17;
+        for (int k = 0; k < n; k++) {
+            const Item *it = l->v + cur + k;
+            hs = mezclar(hs, it->clase == 0 ? 0x55AA55AAull : it->huella);
+        }
+        int enc = 0;
+        for (int q = 0; q < nvp && !enc; q++) {
+            if (vp[q].huella != hs || vp[q].n != n) continue;
+            int eq = 1;
+            for (int k = 0; k < n && eq; k++) {
+                if (k == vp[q].ppos) eq = l->v[cur + k].clase == 0;
+                else eq = iguales(l->v + vp[q].ini + k, l->v + cur + k);
+            }
+            if (eq) {
+                vec_push(params, l->v[cur + vp[q].ppos].v);
+                enc = 1;
+            }
+        }
+        if (!enc) {
+            // Forma nueva (por ejemplo, otra plantilla de Pluma): probar cada token numérico contra la plantilla.
+            int ppos = -1;
+            for (int cand = 0; cand < n && ppos < 0; cand++) {
+                if (l->v[cur + cand].clase != 0) continue;
+                int gn_antes = gt.n;
+                Sim sc = {&gt, tipos_p, D, 0, cand, D};
+                Pila pc = {0};
+                if (ejecutar(&sc, &pc, l->v + cur, n) && pc.n == pc.ent && asegurar(&sc, &pc, D) &&
+                    !memcmp(pc.v, sal_tpl, sizeof(int) * (size_t)D)) {
+                    ppos = cand;
+                }
+                (void)gn_antes;
+            }
+            if (ppos < 0) break;
+            vec_push(params, l->v[cur + ppos].v);
+            if (nvp < VISTOS_P) {
+                vp[nvp].ini = cur;
+                vp[nvp].n = n;
+                vp[nvp].ppos = ppos;
+                vp[nvp++].huella = hs;
+            }
+        }
+        fin = i + 1;
+        cur = fin;
+    }
+    free(gt.v);
+    free(gt.tabla);
+    if (params.n < 64) {
+        free(params.v);
+        return 0;
+    }
+    *ini_out = r1_ini;
+    *fin_out = fin;
+    *tpl_ini = r1_ini;
+    *tpl_n = r1_n;
+    *tpl_ppos = ppos1;
+    *params_out = params.v;
+    return (int)params.n;
 }
 
 // --------------------------------------------------------------------------------- programa lineal
@@ -1061,34 +1243,61 @@ static void correr(const Prog *p, double *const *R, int n) {
 // --------------------------------------------------------------------------------- función
 
 // PASO_GUARDA: las vueltas en que se guarda estado para detectar ciclos son múltiplos de esto (potencia de dos).
-enum { CARRILES = 256, MAX_ES = 32, EDAD_BRENT = 32, PASO_GUARDA = 16 };
+enum { CARRILES = 256, MAX_ES = 32, EDAD_BRENT = 32, PASO_GUARDA = 16, MAX_BUCLES = 4 };
 enum { R_INVARIANTE, R_NUCLEO, R_INDUCCION };
+
+typedef struct {
+    int rep, K;
+    int guarda;               // registro del cuerpo con la condición común, o -1
+    uint8_t clase[MAX_PILA];  // de cada ranura que toca el cuerpo
+    int nucleo, induccion;
+    Prog cuerpo;
+    Jit jit;                  // código máquina NEON (si es bucle uniforme y se pudo)
+    // Bucle parametrizado (una constante distinta por vuelta):
+    int nparams;              // 0 o 1
+    int param_reg;            // registro de entrada en `cuerpo` donde va params[vuelta]
+    double *params;           // rep valores
+    int32_t *iparams;         // los mismos como enteros si todos son enteros acotados
+    JitParam jit_param;       // código máquina entero 4x (si aplica y pasa la comprobación)
+} Bucle;
 
 struct Funcion {
     int m, nsal, nops;
     double dom[MAX_ES][2], ran[MAX_ES][2];
-    int bucle;        // el programa es: previo, cuerpo repetido `rep` veces, final
-    int rep;
-    Prog previo, cuerpo, final;
-    int D, K;         // profundidad de la pila al entrar en el bucle; ranuras (desde la cima) que toca el cuerpo
-    int guarda;       // registro del cuerpo con la condición común a todas las ranuras que cambian, o -1
-    uint8_t clase[MAX_PILA];  // de cada ranura que toca el cuerpo
-    int nucleo, induccion;
-    Jit jit;          // el cuerpo, en código máquina (si se pudo)
+    int nbucles;              // 0: solo previo; > 0: previo, bucles[0..nbucles-1], final
+    int D;                    // profundidad de la pila al entrar en los bucles
+    Prog previo, final;
+    Bucle bucles[MAX_BUCLES];
 };
 
 int funcion_entradas(const Funcion *f) { return f->m; }
 int funcion_salidas(const Funcion *f) { return f->nsal; }
-int funcion_repeticiones(const Funcion *f) { return f->bucle ? f->rep : 0; }
+int funcion_repeticiones(const Funcion *f) {
+    int t = 0;
+    for (int i = 0; i < f->nbucles; i++) t += f->bucles[i].rep;
+    return t;
+}
 int funcion_operadores(const Funcion *f) { return f->nops; }
-int funcion_nativa(const Funcion *f) { return f->jit.fn != NULL; }
+int funcion_nativa(const Funcion *f) {
+    for (int i = 0; i < f->nbucles; i++)
+        if (f->bucles[i].jit.fn || f->bucles[i].jit_param.fn) return 1;
+    return 0;
+}
+
+static void bucle_liberar(Bucle *b) {
+    prog_liberar(&b->cuerpo);
+    jit_liberar(&b->jit);
+    jit_param_liberar(&b->jit_param);
+    free(b->params);
+    free(b->iparams);
+    memset(b, 0, sizeof *b);
+}
 
 void funcion_liberar(Funcion *f) {
     if (!f) return;
     prog_liberar(&f->previo);
-    prog_liberar(&f->cuerpo);
+    for (int i = 0; i < f->nbucles; i++) bucle_liberar(f->bucles + i);
     prog_liberar(&f->final);
-    jit_liberar(&f->jit);
     free(f);
 }
 
@@ -1107,14 +1316,13 @@ static int depende(const Grafo *g, int id, const uint8_t *mascara, int8_t *memo)
     return memo[id] = (int8_t)r;
 }
 
-// Compila el cuerpo del bucle y clasifica sus ranuras. Devuelve 0 si no sirve como bucle.
-static int compilar_cuerpo(Funcion *f, const Item *it, int n, const uint8_t *tipos, int D) {
+// Compila el cuerpo de un bucle uniforme y clasifica sus ranuras. Devuelve 0 si no sirve como bucle.
+static int compilar_cuerpo(Bucle *b, const Item *it, int n, const uint8_t *tipos, int D) {
     Grafo g = {0};
-    Sim s = {&g, tipos, D, 0};
+    Sim s = {&g, tipos, D, 0, 0, 0};
     Pila *p = xcalloc(1, sizeof *p);
     int ok = ejecutar(&s, p, it, n) && p->n == p->ent && p->n > 0;
     int K = p->n;
-    // Cada ranura debe conservar su tipo de una vuelta a otra.
     for (int k = 0; ok && k < K; k++) ok = g.v[p->v[K - 1 - k]].tipo == tipos[k];
     if (ok) {
         int *sal = xmalloc(sizeof(int) * (size_t)K);
@@ -1133,17 +1341,18 @@ static int compilar_cuerpo(Funcion *f, const Item *it, int n, const uint8_t *tip
         }
         if (!cambian) ok = 0;
         if (!comun) guarda = -1;
-        // Clasificación para el detector de ciclos. Una ranura de inducción es la que avanza a paso constante
-        // y de la que no depende nada más; el resto de las que cambian forman el núcleo.
+        // Clasificación para el detector de ciclos. Una ranura de inducción avanza a paso constante
+        // (directamente o bajo un condicional `sel(c, k + K, k)`) y ninguna ranura del núcleo depende de ella.
         uint8_t inductiva[MAX_PILA] = {0};
         for (int k = 0; k < K; k++) {
             const Nodo *x = g.v + sal[k];
-            f->clase[k] = R_NUCLEO;
+            b->clase[k] = R_NUCLEO;
             if (x->op == N_ENT && x->a == k) {
-                f->clase[k] = R_INVARIANTE;
+                b->clase[k] = R_INVARIANTE;
                 continue;
             }
-            if (guarda >= 0) x = g.v + x->b;  // el valor nuevo
+            if (guarda >= 0) x = g.v + x->b;
+            else if (x->op == N_SEL && g.v[x->c].op == N_ENT && g.v[x->c].a == k) x = g.v + x->b;
             if ((x->op == N_ADD || x->op == N_SUB) && g.v[x->a].op == N_ENT && g.v[x->a].a == k && g.v[x->b].op == N_K)
                 inductiva[k] = 1;
             else if (x->op == N_ADD && g.v[x->b].op == N_ENT && g.v[x->b].a == k && g.v[x->a].op == N_K)
@@ -1151,42 +1360,36 @@ static int compilar_cuerpo(Funcion *f, const Item *it, int n, const uint8_t *tip
         }
         int8_t *memo = xmalloc((size_t)g.n + 1);
         for (int cambio = 1; cambio;) {
-            // Una candidata deja de serlo si la leen la condición o el valor nuevo de una ranura del núcleo.
             cambio = 0;
             memset(memo, -1, (size_t)g.n + 1);
             int leida = guarda >= 0 && depende(&g, guarda, inductiva, memo);
             for (int k = 0; k < K && !leida; k++)
-                if (f->clase[k] == R_NUCLEO && !inductiva[k]) leida = depende(&g, sal[k], inductiva, memo);
+                if (b->clase[k] == R_NUCLEO && !inductiva[k]) leida = depende(&g, sal[k], inductiva, memo);
             if (leida) {
-                // Sin saber cuál, se renuncia a todas: el ciclo no se detectará, pero el resultado no cambia.
                 for (int k = 0; k < K; k++) cambio |= inductiva[k], inductiva[k] = 0;
             }
         }
         free(memo);
-        f->nucleo = f->induccion = 0;
+        b->nucleo = b->induccion = 0;
         for (int k = 0; k < K; k++) {
-            if (f->clase[k] == R_INVARIANTE) continue;
+            if (b->clase[k] == R_INVARIANTE) continue;
             if (inductiva[k]) {
-                f->clase[k] = R_INDUCCION;
-                f->induccion++;
+                b->clase[k] = R_INDUCCION;
+                b->induccion++;
             } else
-                f->nucleo++;
+                b->nucleo++;
         }
-        // Salidas del programa: el valor nuevo de cada ranura (sin la selección, si hay condición común)
-        // y, al final, la propia condición.
         int *fin = xmalloc(sizeof(int) * (size_t)(K + 1));
         for (int k = 0; k < K; k++) {
             const Nodo *x = g.v + sal[k];
-            fin[k] = guarda >= 0 && f->clase[k] != R_INVARIANTE ? x->b : sal[k];
+            fin[k] = guarda >= 0 && b->clase[k] != R_INVARIANTE ? x->b : sal[k];
         }
-        // Las invariantes no necesitan registro propio.
         Prog pr;
         VEC(int) lista = {0};
         for (int k = 0; k < K; k++)
-            if (f->clase[k] != R_INVARIANTE) vec_push(lista, fin[k]);
+            if (b->clase[k] != R_INVARIANTE) vec_push(lista, fin[k]);
         if (guarda >= 0) vec_push(lista, guarda);
         programar(&g, lista.v, (int)lista.n, K, 0, &pr);
-        // Registros propios para las ranuras que cambian (no para la condición).
         int nreg = pr.nreg;
         VEC(Ins) extra = {0};
         int cuantas = (int)lista.n - (guarda >= 0);
@@ -1208,12 +1411,42 @@ static int compilar_cuerpo(Funcion *f, const Item *it, int n, const uint8_t *tip
         }
         free(extra.v);
         fundir(&pr, -1);
-        f->cuerpo = pr;
-        f->guarda = guarda >= 0 ? pr.sal[lista.n - 1] : -1;
-        f->K = K;
+        b->cuerpo = pr;
+        b->guarda = guarda >= 0 ? pr.sal[lista.n - 1] : -1;
+        b->K = K;
         free(lista.v);
         free(fin);
         free(sal);
+    }
+    free(p);
+    free(g.v);
+    free(g.tabla);
+    return ok;
+}
+
+// Compila el cuerpo de un bucle parametrizado (una constante variable por vuelta en la ranura K).
+static int compilar_cuerpo_param(Bucle *b, const Item *it, int n, int ppos, const uint8_t *tipos, int D) {
+    Grafo g = {0};
+    uint8_t tp[MAX_PILA];
+    memcpy(tp, tipos, (size_t)D);
+    tp[D] = TY_NUM;
+    Sim s = {&g, tp, D, 0, ppos, D};
+    Pila *p = xcalloc(1, sizeof *p);
+    int ok = ejecutar(&s, p, it, n) && p->n == p->ent && asegurar(&s, p, D);
+    for (int k = 0; ok && k < D; k++) ok = g.v[p->v[D - 1 - k]].tipo == tipos[k];
+    if (ok) {
+        int sal[16];
+        for (int k = 0; k < D; k++) sal[k] = p->v[D - 1 - k];
+        Prog pr;
+        programar(&g, sal, D, D + 1, 1, &pr);
+        fundir(&pr, -1);
+        b->cuerpo = pr;
+        b->guarda = -1;
+        b->K = D;
+        b->nparams = 1;
+        b->param_reg = D;
+        for (int k = 0; k < D; k++) b->clase[k] = R_NUCLEO;
+        b->nucleo = D;
     }
     free(p);
     free(g.v);
@@ -1230,7 +1463,6 @@ Funcion *funcion_compilar(Doc *d, const Obj *o) {
     Funcion *f = xcalloc(1, sizeof *f);
     f->m = dom->lista.n / 2;
     f->nsal = ran->lista.n / 2;
-    f->guarda = -1;
     double v[2 * MAX_ES];
     int ok = lista_nums(d, dom, v, 2 * f->m);
     for (int i = 0; ok && i < f->m; i++) f->dom[i][0] = v[2 * i], f->dom[i][1] = v[2 * i + 1];
@@ -1255,37 +1487,63 @@ Funcion *funcion_compilar(Doc *d, const Obj *o) {
     memset(tipos_ent, TY_NUM, sizeof tipos_ent);
     Grafo g = {0};
     Pila *pila = xcalloc(1, sizeof *pila);
+
+    // 1) Buscar bucles uniformes (uno o varios consecutivos, p. ej. fase sin trampas seguida de fase con trampas).
     int ini = 0, periodo = 0, veces = ok ? buscar_repeticion(prog, &ini, &periodo) : 0;
-    // Si la repetición literal cubre poco del programa, buscar también bloques equivalentes.
-    // En ese caso `periodo` mide solo la primera vuelta y `desde` marca el inicio del sufijo.
     int desde = ini + periodo * veces;
     if (ok && desde - ini < prog->n / 2) {
-        int equivalentes = repetir_condicionales(prog, tipos_ent, f->m, &ini, &periodo, &desde);
-        if (equivalentes) veces = equivalentes;
+        int i1 = 0, p1 = 0, d1 = 0, v1 = repetir_condicionales_en(prog, 0, tipos_ent, f->m, 1, &i1, &p1, &d1);
+        int i2 = 0, p2 = 0, d2 = 0, v2 = repetir_condicionales_en(prog, 0, tipos_ent, f->m, 2, &i2, &p2, &d2);
+        // Preferir el bucle que empiece antes si cubre un tramo relevante (p. ej. fase 1 antes de fase 2).
+        if (v1 && d1 - i1 > desde - ini && (!v2 || i1 <= i2)) {
+            veces = v1; ini = i1; periodo = p1; desde = d1;
+        } else if (v2 && d2 - i2 > desde - ini) {
+            veces = v2; ini = i2; periodo = p2; desde = d2;
+        }
     }
     if (ok && veces) {
-        // previo | cuerpo x veces | final
-        Sim s = {&g, tipos_ent, f->m, 0};
+        Sim s = {&g, tipos_ent, f->m, 0, 0, 0};
         int bien = ejecutar(&s, pila, prog->v, ini) && pila->n <= MAX_PILA / 2;
-        // Pila al entrar en el bucle: lo que queda de las entradas (por debajo) y lo que ha puesto el previo.
         int resto = f->m - pila->ent, D = resto + pila->n;
         int *sal = xmalloc(sizeof(int) * (size_t)(D + 1));
         uint8_t *tipos = xmalloc((size_t)D + 1);
+        int nb = 0;
         if (bien) {
             for (int j = 0; j < resto; j++) sal[j] = nodo(&g, N_ENT, TY_NUM, f->m - 1 - j, 0, 0, 0);
             for (int j = 0; j < pila->n; j++) sal[resto + j] = pila->v[j];
             for (int k = 0; k < D; k++) tipos[k] = g.v[sal[D - 1 - k]].tipo;
-            bien = compilar_cuerpo(f, prog->v + ini, periodo, tipos, D);
+            f->bucles[0].guarda = -1;
+            bien = compilar_cuerpo(f->bucles + 0, prog->v + ini, periodo, tipos, D);
+            if (bien) {
+                f->bucles[0].rep = veces;
+                nb = 1;
+            }
+        }
+        // Encadenar bucles consecutivos si queda mucho programa tras `desde` (p. ej. segundo tramo con otro paso).
+        int pos = desde;
+        while (bien && nb < MAX_BUCLES && prog->n - pos > 64) {
+            int bi = pos, bp = 0, bd = pos, bv = 0;
+            for (int paso = 2; paso >= 1; paso--) {
+                int ci = 0, cp = 0, cd = 0;
+                int cv = repetir_condicionales_en(prog, pos, tipos, D, paso, &ci, &cp, &cd);
+                if (cv && ci == pos && cd - ci > bd - bi) {
+                    bv = cv; bi = ci; bp = cp; bd = cd;
+                }
+            }
+            if (!bv) break;
+            f->bucles[nb].guarda = -1;
+            if (!compilar_cuerpo(f->bucles + nb, prog->v + bi, bp, tipos, D)) break;
+            f->bucles[nb].rep = bv;
+            nb++;
+            pos = bd;
         }
         if (bien) {
             programar(&g, sal, D, f->m, 0, &f->previo);
             fundir(&f->previo, -1);
-            // El final parte de la pila tal como queda tras el bucle: D ranuras con los mismos tipos.
             Grafo g2 = {0};
-            Sim s2 = {&g2, tipos, D, 0};
+            Sim s2 = {&g2, tipos, D, 0, 0, 0};
             Pila *p2 = xcalloc(1, sizeof *p2);
-            bien = ejecutar(&s2, p2, prog->v + desde, prog->n - desde);
-            // Las salidas son los últimos valores de la pila; si faltan, se toman de las ranuras de entrada.
+            bien = ejecutar(&s2, p2, prog->v + pos, prog->n - pos);
             if (bien && p2->n < f->nsal) bien = asegurar(&s2, p2, f->nsal);
             for (int i = 0; bien && i < f->nsal; i++) bien = g2.v[p2->v[p2->n - f->nsal + i]].tipo == TY_NUM;
             if (bien) {
@@ -1297,34 +1555,97 @@ Funcion *funcion_compilar(Doc *d, const Obj *o) {
             free(g2.tabla);
         }
         if (bien) {
-            f->bucle = 1;
-            f->rep = veces;
+            f->nbucles = nb;
             f->D = D;
 #ifdef CON_JIT
-            // Registro con el valor nuevo de la primera ranura del núcleo, que es la que vigila el detector de ciclos.
-            int reg_nucleo = -1;
-            for (int k = 0, c = 0; k < f->K && reg_nucleo < 0; k++) {
-                if (f->clase[k] == R_INVARIANTE) continue;
-                if (f->clase[k] == R_NUCLEO) reg_nucleo = f->cuerpo.sal[c];
-                c++;
+            for (int bi = 0; bi < nb; bi++) {
+                Bucle *b = f->bucles + bi;
+                int reg_nucleo = -1;
+                for (int k = 0, c = 0; k < b->K && reg_nucleo < 0; k++) {
+                    if (b->clase[k] == R_INVARIANTE) continue;
+                    if (b->clase[k] == R_NUCLEO) reg_nucleo = b->cuerpo.sal[c];
+                    c++;
+                }
+                jit_compilar(&b->cuerpo, b->guarda, b->nucleo > 0 && b->nucleo <= 8 ? reg_nucleo : -1, &b->jit);
             }
-            jit_compilar(&f->cuerpo, f->guarda, f->nucleo > 0 && f->nucleo <= 8 ? reg_nucleo : -1, &f->jit);
 #endif
         } else {
             prog_liberar(&f->previo);
-            prog_liberar(&f->cuerpo);
+            for (int bi = 0; bi < nb; bi++) bucle_liberar(f->bucles + bi);
             prog_liberar(&f->final);
         }
         free(sal);
         free(tipos);
     }
-    if (ok && !f->bucle) {
+
+    // 2) Si no hubo bucle uniforme, probar bucle parametrizado (mismo cuerpo con una constante distinta por vuelta).
+    if (ok && !f->nbucles && prog->n >= 256) {
+        int p_ini = 0, p_fin = 0, tpl_ini = 0, tpl_n = 0, tpl_ppos = 0;
+        double *params = NULL;
+        int p_rep = buscar_bucle_param(prog, tipos_ent, f->m, &p_ini, &p_fin, &tpl_ini, &tpl_n, &tpl_ppos, &params);
+        if (p_rep) {
+            free(g.v); free(g.tabla);
+            memset(&g, 0, sizeof g);
+            memset(pila, 0, sizeof *pila);
+            Sim s = {&g, tipos_ent, f->m, 0, 0, 0};
+            int bien = ejecutar(&s, pila, prog->v, p_ini) && pila->n <= 16;
+            int resto = f->m - pila->ent, D = resto + pila->n;
+            int sal[32];
+            uint8_t tipos[32];
+            if (bien && D > 0 && D <= 16) {
+                for (int j = 0; j < resto; j++) sal[j] = nodo(&g, N_ENT, TY_NUM, f->m - 1 - j, 0, 0, 0);
+                for (int j = 0; j < pila->n; j++) sal[resto + j] = pila->v[j];
+                for (int k = 0; k < D; k++) tipos[k] = g.v[sal[D - 1 - k]].tipo;
+                bien = compilar_cuerpo_param(f->bucles + 0, prog->v + tpl_ini, tpl_n, tpl_ppos, tipos, D);
+            } else
+                bien = 0;
+            if (bien) {
+                programar(&g, sal, D, f->m, 0, &f->previo);
+                fundir(&f->previo, -1);
+                Grafo g2 = {0};
+                Sim s2 = {&g2, tipos, D, 0, 0, 0};
+                Pila *p2 = xcalloc(1, sizeof *p2);
+                bien = ejecutar(&s2, p2, prog->v + p_fin, prog->n - p_fin);
+                if (bien && p2->n < f->nsal) bien = asegurar(&s2, p2, f->nsal);
+                for (int i = 0; bien && i < f->nsal; i++) bien = g2.v[p2->v[p2->n - f->nsal + i]].tipo == TY_NUM;
+                if (bien) {
+                    programar(&g2, p2->v + p2->n - f->nsal, f->nsal, D, 0, &f->final);
+                    fundir(&f->final, -1);
+                }
+                free(p2); free(g2.v); free(g2.tabla);
+            }
+            if (bien) {
+                Bucle *b = f->bucles + 0;
+                b->rep = p_rep;
+                b->params = params;
+                int todos_ent = 1;
+                for (int r = 0; r < p_rep && todos_ent; r++)
+                    todos_ent = isfinite(params[r]) && params[r] == floor(params[r]) && params[r] >= 0 && params[r] <= 16777215.0;
+                if (todos_ent) {
+                    b->iparams = xmalloc(sizeof(int32_t) * (size_t)p_rep);
+                    for (int r = 0; r < p_rep; r++) b->iparams[r] = (int32_t)params[r];
+#ifdef CON_JIT
+                    jit_param_compilar(&b->cuerpo, b->K, b->param_reg, b->iparams, p_rep, &b->jit_param);
+#endif
+                }
+                f->nbucles = 1;
+                f->D = D;
+            } else {
+                free(params);
+                prog_liberar(&f->previo);
+                bucle_liberar(f->bucles + 0);
+                prog_liberar(&f->final);
+            }
+        }
+    }
+
+    if (ok && !f->nbucles) {
         // Sin bucle: el programa entero como una sola expresión.
         free(g.v);
         free(g.tabla);
         memset(&g, 0, sizeof g);
         memset(pila, 0, sizeof *pila);
-        Sim s = {&g, tipos_ent, f->m, 0};
+        Sim s = {&g, tipos_ent, f->m, 0, 0, 0};
         ok = ejecutar(&s, pila, prog->v, prog->n) && pila->n >= f->nsal && g.n <= 4000;
         for (int i = 0; ok && i < f->nsal; i++) ok = g.v[pila->v[pila->n - f->nsal + i]].tipo == TY_NUM;
         if (ok) {
@@ -1371,32 +1692,36 @@ static inline double recortar(double x, const double *lim) {
     return x > lim[0] ? (x < lim[1] ? x : lim[1]) : lim[0];
 }
 
-// Evaluador: una máquina con CARRILES puntos en marcha a la vez. Los puntos entran según van quedando carriles
-// libres y salen cuando terminan, cada uno a su ritmo; entre una tanda de puntos y la siguiente los carriles
-// siguen ocupados, de modo que solo se trabaja con pocos al final de todo.
+typedef struct {
+    const Bucle *b;
+    Filas cuerpo;
+    double *mem;
+    double **st;
+    double **guard;
+    uint32_t *enteros;
+    uint32_t *fin_r, *punto_r, *guard_r, *ini_r, *dest;
+    uint64_t *ev;
+    int na;
+    uint32_t ronda, prox;
+    uint32_t edad_brent, paso_guarda;
+    int nuevo[MAX_ES + 8], cambia[MAX_ES + 8], nc, nucleo[8], nn, brent;
+} Etapa;
+
+// Evaluador: una máquina con CARRILES puntos en marcha por etapa.
 struct Evaluador {
     const Funcion *f;
     FuncionSalida salida;
     void *ctx;
-    Filas previo, cuerpo, final;
+    Filas previo, final;
     double *mem;
-    double **st;       // estado: st[j] es la ranura j de la pila contada desde el fondo
-    double **guard;    // estado guardado por el detector de ciclos, por ranura que toca el cuerpo
-    double **hecho;    // estados finales a la espera del programa final
-    double **pend;     // estados iniciales que dejó el previo, aún sin carril
+    double **hecho;
+    double **pend;
     double *sal[MAX_ES];
-    uint32_t *enteros;
-    uint32_t *fin_r, *punto_r, *guard_r, *ini_r;
-    uint32_t *dest;    // punto de cada carril
     uint32_t *hdest;
-    uint64_t *ev;      // sucesos de cada carril en la vuelta en curso
-    int nh, na;        // estados terminados en espera y carriles en marcha
-    uint32_t ronda;
-    uint32_t prox;     // próxima vuelta en que hay que mirar los contadores de los carriles
-    int nuevo[MAX_ES + 8], cambia[MAX_ES + 8], nc, nucleo[8], nn, brent;
+    int nh;
+    Etapa etapas[MAX_BUCLES];
 };
 
-// Termina los puntos acabados: programa final, recorte a /Range y entrega.
 static void vaciar_hechos(Evaluador *m) {
     const Funcion *f = m->f;
     if (!m->nh) return;
@@ -1411,6 +1736,45 @@ static void vaciar_hechos(Evaluador *m) {
     m->nh = 0;
 }
 
+static void etapa_iniciar(Etapa *et, const Bucle *b, int D, int idx) {
+    int B = CARRILES, K = b->K;
+    et->b = b;
+    et->cuerpo = filas_nuevas(&b->cuerpo);
+    if (b->nparams) return;
+    et->mem = xcalloc((size_t)B * (size_t)(D + K + 1), sizeof(double));
+    et->st = xmalloc(sizeof(double *) * (size_t)(D + K + 1));
+    et->guard = et->st + D;
+    for (int j = 0; j < D; j++) et->st[j] = et->mem + (size_t)j * B;
+    for (int k = 0; k < K; k++) et->guard[k] = et->mem + (size_t)(D + k) * B;
+    et->enteros = xcalloc((size_t)B * 5, sizeof(uint32_t));
+    et->fin_r = et->enteros;
+    et->punto_r = et->enteros + B;
+    et->ini_r = et->enteros + 2 * B;
+    et->dest = et->enteros + 3 * B;
+    et->guard_r = et->enteros + 4 * B;
+    et->ev = xmalloc(sizeof(uint64_t) * (size_t)B);
+    et->prox = (uint32_t)-1;
+    // En la segunda etapa (o siguientes), los puntos ya suelen llegar cerca de su órbita: vigilar antes.
+    et->edad_brent = idx == 0 ? EDAD_BRENT : 2;
+    et->paso_guarda = idx == 0 ? PASO_GUARDA : 2;
+    for (int k = 0; k < K; k++) et->cuerpo.R[k] = et->st[D - 1 - k];
+    for (int k = 0; k < K; k++)
+        if (b->clase[k] != R_INVARIANTE) {
+            et->nuevo[et->nc] = b->cuerpo.sal[et->nc];
+            et->cambia[et->nc++] = k;
+            if (b->clase[k] == R_NUCLEO && et->nn < 8) et->nucleo[et->nn++] = k;
+        }
+    et->brent = b->nucleo > 0 && b->nucleo <= 8;
+}
+
+static void etapa_liberar(Etapa *et) {
+    filas_liberar(&et->cuerpo);
+    free(et->mem);
+    free(et->st);
+    free(et->enteros);
+    free(et->ev);
+}
+
 Evaluador *evaluador_nuevo(const Funcion *f, FuncionSalida salida, void *ctx) {
     Evaluador *m = xcalloc(1, sizeof *m);
     int B = CARRILES;
@@ -1418,82 +1782,74 @@ Evaluador *evaluador_nuevo(const Funcion *f, FuncionSalida salida, void *ctx) {
     m->salida = salida;
     m->ctx = ctx;
     m->previo = filas_nuevas(&f->previo);
-    if (!f->bucle) {
+    if (!f->nbucles) {
         m->mem = xmalloc(sizeof(double) * (size_t)B * (size_t)f->nsal);
         for (int k = 0; k < f->nsal; k++) m->sal[k] = m->mem + (size_t)k * B;
         return m;
     }
-    int D = f->D, K = f->K;
-    m->cuerpo = filas_nuevas(&f->cuerpo);
+    int D = f->D;
     m->final = filas_nuevas(&f->final);
-    m->mem = xcalloc((size_t)B * (size_t)(2 * D + K + 1 + f->nsal), sizeof(double));
-    m->st = xmalloc(sizeof(double *) * (size_t)(3 * D + K + 3));
-    m->guard = m->st + D;
-    m->hecho = m->guard + K + 1;
+    m->mem = xcalloc((size_t)B * (size_t)(D + f->nsal), sizeof(double));
+    m->hecho = xmalloc(sizeof(double *) * (size_t)(2 * D + 2));
     m->pend = m->hecho + D + 1;
-    for (int j = 0; j < D; j++) m->st[j] = m->mem + (size_t)j * B, m->hecho[j] = m->mem + (size_t)(D + j) * B;
-    for (int k = 0; k < K; k++) m->guard[k] = m->mem + (size_t)(2 * D + k) * B;
-    for (int k = 0; k < f->nsal; k++) m->sal[k] = m->mem + (size_t)(2 * D + K + 1 + k) * B;
-    m->enteros = xcalloc((size_t)B * 6, sizeof(uint32_t));
-    m->fin_r = m->enteros;
-    m->punto_r = m->enteros + B;
-    m->ini_r = m->enteros + 2 * B;
-    m->dest = m->enteros + 3 * B;
-    m->hdest = m->enteros + 4 * B;
-    m->guard_r = m->enteros + 5 * B;
-    m->ev = xmalloc(sizeof(uint64_t) * (size_t)B);
-    m->prox = (uint32_t)-1;
-    // Las ranuras que toca el cuerpo son sus registros de entrada: comparten fila con el estado.
-    for (int k = 0; k < K; k++) m->cuerpo.R[k] = m->st[D - 1 - k];
-    // Registro donde el cuerpo deja el valor nuevo de cada ranura que cambia.
-    for (int k = 0; k < K; k++)
-        if (f->clase[k] != R_INVARIANTE) {
-            m->nuevo[m->nc] = f->cuerpo.sal[m->nc];
-            m->cambia[m->nc++] = k;
-            if (f->clase[k] == R_NUCLEO && m->nn < 8) m->nucleo[m->nn++] = k;
-        }
-    m->brent = f->nucleo > 0 && f->nucleo <= 8;
+    for (int j = 0; j < D; j++) m->hecho[j] = m->mem + (size_t)j * B;
+    for (int k = 0; k < f->nsal; k++) m->sal[k] = m->mem + (size_t)(D + k) * B;
+    m->hdest = xmalloc(sizeof(uint32_t) * (size_t)B);
+    for (int i = 0; i < f->nbucles; i++) etapa_iniciar(m->etapas + i, f->bucles + i, D, i);
     return m;
 }
 
-// Una pasada del cuerpo por todos los carriles en marcha, y lo que haya que hacer con los que terminan.
-static void ronda(Evaluador *m) {
-    const Funcion *f = m->f;
-    const int D = f->D, K = f->K, B = CARRILES, nc = m->nc, nn = m->nn, na = m->na;
-    const int *nuevo = m->nuevo, *cambia = m->cambia, *nucleo = m->nucleo;
+static void ronda_etapa(Evaluador *m, int idx);
+
+static void etapa_meter_uno(Evaluador *m, int idx, const double *vals, uint32_t dst) {
+    Etapa *et = m->etapas + idx;
+    const Bucle *b = et->b;
+    const int D = m->f->D;
+    while (et->na == CARRILES) ronda_etapa(m, idx);
+    int slot = et->na++;
+    for (int j = 0; j < D; j++) et->st[j][slot] = vals[j];
+    et->dest[slot] = dst;
+    et->ini_r[slot] = et->ronda;
+    et->fin_r[slot] = et->ronda + (uint32_t)b->rep;
+    uint32_t pg = et->paso_guarda;
+    et->punto_r[slot] = (et->ronda + et->edad_brent + pg - 1) & ~(pg - 1);
+    et->guard_r[slot] = et->ronda;
     const double nan = NAN;
-    uint32_t ahora = ++m->ronda;
-    uint64_t *restrict ev = m->ev;
+    for (int k = 0; k < et->nn; k++) et->guard[et->nucleo[k]][slot] = nan;
+    if ((uint32_t)b->rep - 1 < et->prox - et->ronda - 1) et->prox = et->ronda + (uint32_t)b->rep;
+}
+
+static void ronda_etapa(Evaluador *m, int idx) {
+    const Funcion *f = m->f;
+    Etapa *et = m->etapas + idx;
+    const Bucle *b = et->b;
+    const int D = f->D, K = b->K, B = CARRILES, nc = et->nc, nn = et->nn, na = et->na;
+    const int *nuevo = et->nuevo, *cambia = et->cambia, *nucleo = et->nucleo;
+    const double nan = NAN;
+    uint32_t ahora = ++et->ronda;
+    uint64_t *restrict ev = et->ev;
     const int ng = (na + 15) / 16;
-    if (f->jit.fn)
-        f->jit.fn(m->cuerpo.R, (na + 1) / 2, ev, m->brent ? m->guard[nucleo[0]] : NULL);
+    if (b->jit.fn)
+        b->jit.fn(et->cuerpo.R, (na + 1) / 2, ev, et->brent ? et->guard[nucleo[0]] : NULL);
     else
-        correr(&f->cuerpo, m->cuerpo.R, na);
-    // Intercambiar filas: lo nuevo pasa a ser el estado y lo anterior queda en el registro de salida.
+        correr(&b->cuerpo, et->cuerpo.R, na);
     for (int c = 0; c < nc; c++) {
         int k = cambia[c];
-        double *t = m->st[D - 1 - k];
-        m->st[D - 1 - k] = m->cuerpo.R[nuevo[c]];
-        m->cuerpo.R[nuevo[c]] = t;
-        m->cuerpo.R[k] = m->st[D - 1 - k];
+        double *t = et->st[D - 1 - k];
+        et->st[D - 1 - k] = et->cuerpo.R[nuevo[c]];
+        et->cuerpo.R[nuevo[c]] = t;
+        et->cuerpo.R[k] = et->st[D - 1 - k];
     }
-    // Sucesos: 1 termina (punto fijo o se acabaron las vueltas), 2 ciclo detectado, 4 toca guardar estado,
-    // 8 terminó por punto fijo. Los de los valores se miran en todas las vueltas; los de los contadores (se
-    // acabaron las vueltas, toca guardar), solo en la vuelta en que le toca al primero de ellos. Los carriles
-    // van en grupos de 16 y `grupos` lleva un bit por cada uno en el que ha pasado algo: suelen ser pocos.
     uint32_t grupos = 0;
-    // Del núcleo solo se compara aquí la primera ranura; si coincide, el resto se mira al atender el suceso.
-    const double *restrict nx = m->brent ? m->st[D - 1 - nucleo[0]] : NULL, *restrict ny = m->brent ? m->guard[nucleo[0]] : NULL;
-    if (f->jit.fn && f->jit.sucesos) {
-        // El código compilado ya ha dejado los sucesos de los valores en `ev`.
+    const double *restrict nx = et->brent ? et->st[D - 1 - nucleo[0]] : NULL, *restrict ny = et->brent ? et->guard[nucleo[0]] : NULL;
+    if (b->jit.fn && b->jit.sucesos) {
         for (int g = 0; g < ng; g++) {
             uint64_t alguno = 0;
             for (int i = 16 * g; i < 16 * g + 16; i++) alguno |= ev[i];
             grupos |= (uint32_t)(alguno != 0) << g;
         }
-    } else if (f->guarda >= 0) {
-        const double *restrict gd = m->cuerpo.R[f->guarda];
-        // (Las filas tienen CARRILES valores: los grupos se recorren enteros y lo que sobra se descarta después.)
+    } else if (b->guarda >= 0) {
+        const double *restrict gd = et->cuerpo.R[b->guarda];
         for (int g = 0; g < ng; g++) {
             uint64_t alguno = 0;
 #if defined(__aarch64__) && !defined(SIN_NEON)
@@ -1516,10 +1872,9 @@ static void ronda(Evaluador *m) {
             grupos |= (uint32_t)(alguno != 0) << g;
         }
     } else {
-        // Sin condición común: punto fijo si ninguna ranura ha cambiado.
         for (int i = 0; i < 16 * ng; i++) ev[i] = 1;
         for (int c = 0; c < nc; c++) {
-            const double *restrict x = m->st[D - 1 - cambia[c]], *restrict y = m->cuerpo.R[nuevo[c]];
+            const double *restrict x = et->st[D - 1 - cambia[c]], *restrict y = et->cuerpo.R[nuevo[c]];
             for (int i = 0; i < 16 * ng; i++) ev[i] &= x[i] == y[i];
         }
         if (nx)
@@ -1530,9 +1885,9 @@ static void ronda(Evaluador *m) {
             grupos |= (uint32_t)(alguno != 0) << g;
         }
     }
-    int toca_fin = ahora == m->prox, contadores = toca_fin || !(ahora & (PASO_GUARDA - 1));
+    int toca_fin = ahora == et->prox, contadores = toca_fin || !(ahora & (et->paso_guarda - 1));
     if (contadores) {
-        const uint32_t *restrict fr = m->fin_r, *restrict pr = m->punto_r;
+        const uint32_t *restrict fr = et->fin_r, *restrict pr = et->punto_r;
         for (int g = 0; g < ng; g++) {
             uint64_t alguno = 0;
             for (int i = 16 * g; i < 16 * g + 16; i++) {
@@ -1543,80 +1898,77 @@ static void ronda(Evaluador *m) {
             grupos |= (uint32_t)(alguno != 0) << g;
         }
     }
-    // De arriba abajo: al compactar se trae el último carril, que ya está atendido.
     while (grupos) {
         int g = 31 - __builtin_clz(grupos);
         grupos &= ~((uint32_t)1 << g);
-        for (int i = MIN(m->na, 16 * g + 16) - 1; i >= 16 * g; i--) {
+        for (int i = MIN(et->na, 16 * g + 16) - 1; i >= 16 * g; i--) {
             unsigned e = (unsigned)ev[i];
             if (!e) continue;
             if (e & 2)
                 for (int k = 1; k < nn; k++)
-                    if (m->st[D - 1 - nucleo[k]][i] != m->guard[nucleo[k]][i]) e &= ~2u;
+                    if (et->st[D - 1 - nucleo[k]][i] != et->guard[nucleo[k]][i]) e &= ~2u;
             int termina = e & 1;
             if (!termina && (e & 2)) {
-                // El núcleo ha vuelto al estado guardado: el resto de las vueltas repiten este ciclo.
-                uint32_t periodo = ahora - m->guard_r[i];
-                uint32_t quedan = m->fin_r[i] - ahora, saltos = periodo ? quedan / periodo : 0;
+                uint32_t periodo = ahora - et->guard_r[i];
+                uint32_t quedan = et->fin_r[i] - ahora, saltos = periodo ? quedan / periodo : 0;
                 int exacto = saltos > 0;
                 for (int k = 0; k < K && exacto; k++) {
-                    if (f->clase[k] != R_INDUCCION) continue;
-                    double valor = m->st[D - 1 - k][i], paso = valor - m->guard[k][i];
+                    if (b->clase[k] != R_INDUCCION) continue;
+                    double valor = et->st[D - 1 - k][i], paso = valor - et->guard[k][i];
                     exacto = valor == floor(valor) && paso == floor(paso) && fabs(valor + paso * saltos) < 9e15;
                 }
                 if (exacto) {
                     for (int k = 0; k < K; k++)
-                        if (f->clase[k] == R_INDUCCION) m->st[D - 1 - k][i] += (m->st[D - 1 - k][i] - m->guard[k][i]) * saltos;
-                    m->fin_r[i] -= saltos * periodo;
-                    termina = m->fin_r[i] == ahora;
-                    // Si no termina ya, lo hará en una vuelta que puede no ser la que se esperaba.
-                    if (!termina && !toca_fin && m->fin_r[i] - ahora - 1 < m->prox - ahora - 1) m->prox = m->fin_r[i];
+                        if (b->clase[k] == R_INDUCCION) et->st[D - 1 - k][i] += (et->st[D - 1 - k][i] - et->guard[k][i]) * saltos;
+                    et->fin_r[i] -= saltos * periodo;
+                    termina = et->fin_r[i] == ahora;
+                    if (!termina && !toca_fin && et->fin_r[i] - ahora - 1 < et->prox - ahora - 1) et->prox = et->fin_r[i];
                 }
-                // Ya no hace falta vigilar este carril.
-                for (int k = 0; k < nn; k++) m->guard[nucleo[k]][i] = nan;
-                m->punto_r[i] = ahora - 1;
+                for (int k = 0; k < nn; k++) et->guard[nucleo[k]][i] = nan;
+                et->punto_r[i] = ahora - 1;
             } else if (!termina && (e & 4)) {
-                // Guardar el estado. La siguiente vez, cuando el punto tenga la mitad más de edad: bastante
-                // espacio para que quepa un ciclo largo y poca espera desde que el estado deja de cambiar.
-                // Siempre en una vuelta múltiplo de PASO_GUARDA, para que los carriles coincidan.
-                for (int k = 0; k < K; k++) m->guard[k][i] = m->st[D - 1 - k][i];
-                m->guard_r[i] = ahora;
-                m->punto_r[i] = (ahora + (ahora - m->ini_r[i] + 1) / 2 + PASO_GUARDA - 1) & ~(uint32_t)(PASO_GUARDA - 1);
+                for (int k = 0; k < K; k++) et->guard[k][i] = et->st[D - 1 - k][i];
+                et->guard_r[i] = ahora;
+                uint32_t pg = et->paso_guarda;
+                et->punto_r[i] = (ahora + (ahora - et->ini_r[i] + 1) / 2 + pg - 1) & ~(pg - 1);
             }
             if (!termina) continue;
-            // Estado final. Si terminó por punto fijo, la última pasada no cuenta: vale el estado anterior.
-            for (int j = 0; j < D; j++) m->hecho[j][m->nh] = m->st[j][i];
+            double fin_st[MAX_ES + 16];
+            for (int j = 0; j < D; j++) fin_st[j] = et->st[j][i];
             if (e & 8)
-                for (int c = 0; c < nc; c++) m->hecho[D - 1 - cambia[c]][m->nh] = m->cuerpo.R[nuevo[c]][i];
-            m->hdest[m->nh++] = m->dest[i];
-            if (m->nh == B) vaciar_hechos(m);
-            // Ocupar el hueco con el último carril activo.
-            int u = --m->na;
+                for (int c = 0; c < nc; c++) fin_st[D - 1 - cambia[c]] = et->cuerpo.R[nuevo[c]][i];
+            uint32_t dst = et->dest[i];
+            int u = --et->na;
             if (i != u) {
-                for (int j = 0; j < D; j++) m->st[j][i] = m->st[j][u];
-                for (int k = 0; k < K; k++) m->guard[k][i] = m->guard[k][u];
-                m->fin_r[i] = m->fin_r[u];
-                m->punto_r[i] = m->punto_r[u];
-                m->guard_r[i] = m->guard_r[u];
-                m->ini_r[i] = m->ini_r[u];
-                m->dest[i] = m->dest[u];
+                for (int j = 0; j < D; j++) et->st[j][i] = et->st[j][u];
+                for (int k = 0; k < K; k++) et->guard[k][i] = et->guard[k][u];
+                et->fin_r[i] = et->fin_r[u];
+                et->punto_r[i] = et->punto_r[u];
+                et->guard_r[i] = et->guard_r[u];
+                et->ini_r[i] = et->ini_r[u];
+                et->dest[i] = et->dest[u];
+            }
+            if (idx + 1 < f->nbucles) {
+                etapa_meter_uno(m, idx + 1, fin_st, dst);
+            } else {
+                for (int j = 0; j < D; j++) m->hecho[j][m->nh] = fin_st[j];
+                m->hdest[m->nh++] = dst;
+                if (m->nh == B) vaciar_hechos(m);
             }
         }
     }
-    // Próxima vuelta en que a algún carril se le acaban las vueltas. (Guardar estado toca siempre en vueltas
-    // múltiplo de PASO_GUARDA, que se miran todas.)
     if (toca_fin) {
         uint32_t falta = UINT32_MAX;
-        const uint32_t *restrict fr = m->fin_r;
-        for (int i = 0; i < m->na; i++) falta = MIN(falta, fr[i] - ahora - 1);
-        m->prox = falta == UINT32_MAX ? ahora - 1 : ahora + falta + 1;
+        const uint32_t *restrict fr = et->fin_r;
+        for (int i = 0; i < et->na; i++) falta = MIN(falta, fr[i] - ahora - 1);
+        et->prox = falta == UINT32_MAX ? ahora - 1 : ahora + falta + 1;
     }
 }
 
 void evaluador_poner(Evaluador *m, const double *const *ent, const uint32_t *destino, size_t n) {
     const Funcion *f = m->f;
     const int B = CARRILES;
-    if (!f->bucle) {
+    if (!f->nbucles) {
         for (size_t ini = 0; ini < n; ini += CARRILES) {
             int k = (int)MIN((size_t)CARRILES, n - ini);
             for (int e = 0; e < f->m; e++) {
@@ -1634,18 +1986,95 @@ void evaluador_poner(Evaluador *m, const double *const *ent, const uint32_t *des
         }
         return;
     }
-    const int D = f->D, nn = m->nn;
+    // Bucle parametrizado (una constante distinta por vuelta): todos los carriles recorren las mismas `rep` vueltas.
+    if (f->nbucles == 1 && f->bucles[0].nparams) {
+        const Bucle *b = f->bucles + 0;
+        Etapa *et = m->etapas + 0;
+        const int D = f->D, K = b->K;
+        for (size_t ini = 0; ini < n; ini += CARRILES) {
+            int np = (int)MIN((size_t)CARRILES, n - ini);
+            for (int e = 0; e < f->m; e++) {
+                double *r = m->previo.R[f->m - 1 - e];
+                const double *x = ent[e] + ini;
+                for (int i = 0; i < np; i++) r[i] = recortar(x[i], f->dom[e]);
+            }
+            correr(&f->previo, m->previo.R, np);
+            int usar_jit = b->jit_param.fn != NULL && b->iparams != NULL;
+            if (usar_jit) {
+                for (int k = 0; k < K && usar_jit; k++) {
+                    const double *src = m->previo.R[f->previo.sal[D - 1 - k]];
+                    for (int i = 0; i < np; i++) {
+                        double v = src[i];
+                        if (!(v >= 0 && v <= 16777215.0 && v == floor(v))) { usar_jit = 0; break; }
+                    }
+                }
+            }
+            if (usar_jit) {
+                int n16 = ((np + 31) / 32) * 2;
+                int32_t buf[CARRILES * 2];
+                for (int i = 0; i < np; i++) {
+                    int v = i / 4, lane = i % 4;
+                    for (int k = 0; k < K; k++)
+                        buf[(v * K + k) * 4 + lane] = (int32_t)m->previo.R[f->previo.sal[D - 1 - k]][i];
+                }
+                for (int i = np; i < n16 * 16; i++) {
+                    int v = i / 4, lane = i % 4;
+                    for (int k = 0; k < K; k++) buf[(v * K + k) * 4 + lane] = 0;
+                }
+                b->jit_param.fn(buf, b->iparams, b->rep, n16);
+                for (int j = 0; j < D; j++) {
+                    int k = D - 1 - j;
+                    if (k < K) {
+                        for (int i = 0; i < np; i++) {
+                            int v = i / 4, lane = i % 4;
+                            m->final.R[k][i] = (double)buf[(v * K + k) * 4 + lane];
+                        }
+                    } else
+                        memcpy(m->final.R[k], m->previo.R[f->previo.sal[j]], sizeof(double) * (size_t)np);
+                }
+            } else {
+                for (int k = 0; k < K; k++)
+                    memcpy(et->cuerpo.R[k], m->previo.R[f->previo.sal[D - 1 - k]], sizeof(double) * (size_t)np);
+                for (int r = 0; r < b->rep; r++) {
+                    double pv = b->params[r];
+                    double *pr = et->cuerpo.R[b->param_reg];
+                    for (int i = 0; i < np; i++) pr[i] = pv;
+                    correr(&b->cuerpo, et->cuerpo.R, np);
+                    for (int k = 0; k < K; k++) {
+                        double *t = et->cuerpo.R[k];
+                        et->cuerpo.R[k] = et->cuerpo.R[b->cuerpo.sal[k]];
+                        et->cuerpo.R[b->cuerpo.sal[k]] = t;
+                    }
+                }
+                for (int j = 0; j < D; j++) {
+                    int k = D - 1 - j;
+                    if (k < K) memcpy(m->final.R[k], et->cuerpo.R[k], sizeof(double) * (size_t)np);
+                    else memcpy(m->final.R[k], m->previo.R[f->previo.sal[j]], sizeof(double) * (size_t)np);
+                }
+            }
+            correr(&f->final, m->final.R, np);
+            for (int s = 0; s < f->nsal; s++) {
+                const double *x = m->final.R[f->final.sal[s]];
+                double *d = m->sal[s];
+                for (int i = 0; i < np; i++) d[i] = recortar(x[i], f->ran[s]);
+            }
+            m->salida(m->ctx, destino + ini, m->sal, np);
+        }
+        return;
+    }
+
+    Etapa *et0 = m->etapas + 0;
+    const Bucle *b0 = et0->b;
+    const int D = f->D, nn = et0->nn;
     const double nan = NAN;
-    size_t sig = 0;      // siguiente punto por empezar
-    int np = 0, ip = 0;  // estados iniciales ya calculados por el previo y cuántos se han repartido
+    size_t sig = 0;
+    int np = 0, ip = 0;
     for (;;) {
-        // Rellenar los carriles libres con puntos nuevos.
-        while (m->na < B) {
+        while (et0->na < B) {
             if (ip == np) {
-                if (sig >= n) return;  // los carriles que quedan en marcha siguen con la tanda siguiente
+                if (sig >= n) return;
                 np = (int)MIN((size_t)B, n - sig);
                 for (int e = 0; e < f->m; e++) {
-                    // La entrada e es la ranura m - 1 - e contando desde la cima.
                     double *r = m->previo.R[f->m - 1 - e];
                     const double *x = ent[e] + sig;
                     for (int i = 0; i < np; i++) r[i] = recortar(x[i], f->dom[e]);
@@ -1655,34 +2084,36 @@ void evaluador_poner(Evaluador *m, const double *const *ent, const uint32_t *des
                 ip = 0;
                 sig += (size_t)np;
             }
-            int na = m->na, cuantos = MIN(B - na, np - ip);
-            for (int j = 0; j < D; j++) memcpy(m->st[j] + na, m->pend[j] + ip, sizeof(double) * (size_t)cuantos);
+            int na = et0->na, cuantos = MIN(B - na, np - ip);
+            for (int j = 0; j < D; j++) memcpy(et0->st[j] + na, m->pend[j] + ip, sizeof(double) * (size_t)cuantos);
+            uint32_t pg = et0->paso_guarda;
             for (int i = 0; i < cuantos; i++) {
-                m->dest[na + i] = destino[sig - (size_t)np + (size_t)ip + (size_t)i];
-                m->ini_r[na + i] = m->ronda;
-                m->fin_r[na + i] = m->ronda + (uint32_t)f->rep;
-                m->punto_r[na + i] = (m->ronda + EDAD_BRENT + PASO_GUARDA - 1) & ~(uint32_t)(PASO_GUARDA - 1);
-                m->guard_r[na + i] = m->ronda;
-                for (int k = 0; k < nn; k++) m->guard[m->nucleo[k]][na + i] = nan;
+                et0->dest[na + i] = destino[sig - (size_t)np + (size_t)ip + (size_t)i];
+                et0->ini_r[na + i] = et0->ronda;
+                et0->fin_r[na + i] = et0->ronda + (uint32_t)b0->rep;
+                et0->punto_r[na + i] = (et0->ronda + et0->edad_brent + pg - 1) & ~(pg - 1);
+                et0->guard_r[na + i] = et0->ronda;
+                for (int k = 0; k < nn; k++) et0->guard[et0->nucleo[k]][na + i] = nan;
             }
-            // A los carriles nuevos se les pueden acabar las vueltas antes que a los demás.
-            if (cuantos && (uint32_t)f->rep - 1 < m->prox - m->ronda - 1) m->prox = m->ronda + (uint32_t)f->rep;
+            if (cuantos && (uint32_t)b0->rep - 1 < et0->prox - et0->ronda - 1) et0->prox = et0->ronda + (uint32_t)b0->rep;
             ip += cuantos;
-            m->na += cuantos;
+            et0->na += cuantos;
         }
-        ronda(m);
+        ronda_etapa(m, 0);
     }
 }
 
 void evaluador_terminar(Evaluador *m) {
-    if (m->f->bucle) {
-        while (m->na) ronda(m);
-        vaciar_hechos(m);
-        filas_liberar(&m->cuerpo);
+    if (m->f->nbucles) {
+        if (!m->f->bucles[0].nparams) {
+            for (int i = 0; i < m->f->nbucles; i++)
+                while (m->etapas[i].na) ronda_etapa(m, i);
+            vaciar_hechos(m);
+        }
+        for (int i = 0; i < m->f->nbucles; i++) etapa_liberar(m->etapas + i);
         filas_liberar(&m->final);
-        free(m->st);
-        free(m->enteros);
-        free(m->ev);
+        free(m->hecho);
+        free(m->hdest);
     }
     filas_liberar(&m->previo);
     free(m->mem);
